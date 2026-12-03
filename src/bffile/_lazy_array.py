@@ -303,7 +303,7 @@ class LazyBioArray:
             if nrgb > 1:
                 chunks = (*chunks, nrgb)  # type: ignore[assignment]
 
-        return da.from_array(self, chunks=chunks)  # type: ignore
+        return da.from_array(_DaskSource(self), chunks=chunks)  # type: ignore
 
     def to_xarray(self) -> xarray.DataArray:
         """Return xarray.DataArray for specified series and resolution.
@@ -628,8 +628,9 @@ class LazyBioArray:
             return
 
         bf = self._biofile
-        # Acquire lock once for entire batch read
-        with bf.ensure_open(), bf._lock:
+        # Acquire lock once for entire batch read.  Lock *before* ensure_open, so
+        # concurrent reads of a closed file can't close it under each other.
+        with bf._lock, bf.ensure_open():
             # Set series and resolution once at start (not on every iteration)
             reader = bf._ensure_java_reader()
             reader.setSeries(self._series)
@@ -662,6 +663,26 @@ class LazyBioArray:
                 elif x_squee:  # only x squeezed: drop axis 1
                     plane = plane[:, 0]
                 write_plane(ti, ci, zi, plane)
+
+
+class _DaskSource:
+    """Array-like for `da.from_array` whose chunks are numpy arrays.
+
+    Because LazyBioArray defines `__array_function__`, dask would otherwise keep
+    each chunk as an unread LazyBioArray view (even with `asarray=True`), which
+    breaks numpy ops on chunks (e.g. the newaxis index added by `da.stack`, #66).
+    Plain slice chains are still fused into the read by dask's `getter`; anything
+    else reads whole chunks, as with any `from_array` source.
+    """
+
+    def __init__(self, arr: LazyBioArray) -> None:
+        self._arr = arr
+        self.shape = arr.shape
+        self.dtype = arr.dtype
+        self.ndim = arr.ndim
+
+    def __getitem__(self, key: Any) -> np.ndarray:
+        return np.asarray(self._arr[key])
 
 
 def _make_plane_writer(
