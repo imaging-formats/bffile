@@ -20,7 +20,7 @@ from bffile._core_metadata import CoreMetadata
 from bffile._series import Series
 
 from . import _utils
-from ._java_stuff import jtype_to_python
+from ._java_stuff import jtype_to_python, sync_java_log_level
 from ._jimports import jimport
 
 if TYPE_CHECKING:
@@ -328,6 +328,8 @@ class BioFile(Sequence[Series]):
         with self._lock:
             if self._java_reader is not None and not self._suspended:
                 return self  # Already open
+
+            sync_java_log_level()  # pick up changes to the Python log level
 
             if self._suspended:
                 if self._java_reader is not None:

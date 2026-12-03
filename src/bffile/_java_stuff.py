@@ -93,6 +93,13 @@ _JAVA_TO_PY_LEVEL = {
 }
 
 
+def _java_root_logger() -> Any:
+    """Return the Java root logger (a logback Logger, unless another SLF4J
+    binding is on the classpath)."""
+    Slf4jFactory = scyjava.jimport("org.slf4j.LoggerFactory")
+    return Slf4jFactory.getILoggerFactory().getLogger("ROOT")
+
+
 def redirect_java_logging(logger: logging.Logger | None = None) -> None:
     """Redirect Java logging to Python logger."""
     _logger = logger or LOGGER
@@ -111,9 +118,7 @@ def redirect_java_logging(logger: logging.Logger | None = None) -> None:
     # Create a proxy for the Appender interface
     proxy = jpype.JProxy("ch.qos.logback.core.Appender", inst=PyAppender())
 
-    # Get the LoggerContext
-    Slf4jFactory = scyjava.jimport("org.slf4j.LoggerFactory")
-    root = Slf4jFactory.getILoggerFactory().getLogger("ROOT")
+    root = _java_root_logger()
 
     # remove the console appender
     with contextlib.suppress(AttributeError):
@@ -123,6 +128,32 @@ def redirect_java_logging(logger: logging.Logger | None = None) -> None:
 
         # add the Python appender
         root.addAppender(proxy)
+
+    sync_java_log_level()
+
+
+def sync_java_log_level() -> None:
+    """Set the Java root log level from the "bffile" logger's effective level.
+
+    Each Java event that reaches Python crosses JPype and takes the GIL, and some
+    readers log thousands of DEBUG events per read. Runs at JVM start and on
+    every `BioFile.open()`, so a Python level change applies from the next open.
+    """
+    if not jpype.isJVMStarted():
+        return  # start_jvm() syncs once the JVM is up
+    py_level = LOGGER.getEffectiveLevel()
+    # lowest Java level that Python keeps; TRACE stays off, as in logback's default
+    java_level = next(
+        (
+            name
+            for name in ("DEBUG", "INFO", "WARN", "ERROR")
+            if _JAVA_TO_PY_LEVEL[name] >= py_level
+        ),
+        "OFF",
+    )
+    Level = scyjava.jimport("ch.qos.logback.classic.Level")
+    with contextlib.suppress(AttributeError):  # not a logback logger
+        _java_root_logger().setLevel(Level.toLevel(java_level))
 
 
 @cache  # run only once
