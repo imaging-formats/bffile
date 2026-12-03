@@ -360,7 +360,7 @@ class BioFile(Sequence[Series]):
                 r.setOriginalMetadataPopulated(True)
 
             if self._options:
-                mo = jimport("loci.formats.in_.DynamicMetadataOptions")()
+                mo = jimport("loci.formats.in.DynamicMetadataOptions")()
                 for name, value in self._options.items():
                     mo.set(name, str(value))
                 r.setMetadataOptions(mo)

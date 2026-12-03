@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import pickle
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import psutil
@@ -100,6 +100,13 @@ def test_channel_filler_gif(
         meta = bf.core_metadata()
         assert meta.shape.rgb == expect_rgb
         assert meta.is_indexed is expect_indexed
+
+
+def test_options_reach_the_reader(data_dir: Path) -> None:
+    options = {"nativend2.chunkmap": False}
+    with BioFile(data_dir / "ND2_dims_p4z5t3c2y32x32.nd2", options=options) as bf:
+        reader_options: Any = bf._ensure_java_reader().getMetadataOptions()
+        assert str(reader_options.get("nativend2.chunkmap")) == "False"
 
 
 def test_false_color_indexed_file_not_expanded(data_dir: Path) -> None:
