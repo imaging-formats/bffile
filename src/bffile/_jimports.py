@@ -102,7 +102,8 @@ def jimport(
 ) -> type[OMEPyramidStore]: ...
 @overload
 def jimport(
-    classname: Literal["loci.formats.in_.DynamicMetadataOptions"],
+    # Java name; the stubs spell the package `in_` since `in` is a Python keyword
+    classname: Literal["loci.formats.in.DynamicMetadataOptions"],
 ) -> type[DynamicMetadataOptions]: ...
 @overload
 def jimport(
