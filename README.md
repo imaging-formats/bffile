@@ -104,8 +104,9 @@ print(BioFile.bioformats_maven_coordinate())  # e.g. "ome:formats-gpl:8.1.1"
 > This package automatically downloads and manages the Java runtime using
 > [cjdk](https://github.com/cachedjdk/cjdk) (via [scyjava](https://github.com/scijava/scyjava)).
 
-By default, scyjava uses **Zulu JRE 11** (defined
-[here](https://github.com/scijava/scyjava/blob/a2b8bed0a07a87d4c9b715a6dddaad308080f440/src/scyjava/config.py#L15-L20)).
+By default, bffile uses **Zulu JRE 21**, unless scyjava's Java version has
+already been changed (by you or another library). Set `BFF_JAVA_VERSION=11`
+to use Java 11.
 You can configure the Java version and/or vendor using environment variables:
 
 ```bash

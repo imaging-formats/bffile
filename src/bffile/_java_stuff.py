@@ -22,16 +22,18 @@ MAVEN_COORDINATE = "ome:formats-gpl:RELEASE"
 _bff_vendor = os.getenv("BFF_JAVA_VENDOR") or None
 _bff_version = os.getenv("BFF_JAVA_VERSION") or None
 _bff_fetch = os.getenv("BFF_JAVA_FETCH") or None
-if _bff_vendor or _bff_version:
-    _kwargs = {}
-    if _bff_vendor:
-        _kwargs["vendor"] = _bff_vendor
-    if _bff_version:
-        _kwargs["version"] = _bff_version
-    # Control fetch behavior via environment variable
-    # Default: don't force download unless explicitly requested
-    if _bff_fetch:
-        _kwargs["fetch"] = _bff_fetch
+_kwargs: dict[str, str] = {}
+if _bff_vendor:
+    _kwargs["vendor"] = _bff_vendor
+if _bff_version:
+    _kwargs["version"] = _bff_version
+elif scyjava.config.get_java_version() == "11":
+    # Prefer Java 21 (faster with Bio-Formats), but only when scyjava's default
+    # is untouched: scyjava.config is shared by everything in the process.
+    _kwargs["version"] = "21"
+if _bff_fetch:
+    _kwargs["fetch"] = _bff_fetch
+if _kwargs:
     scyjava.config.set_java_constraints(**_kwargs)
 
 # Check if the BIOFORMATS_VERSION environment variable is set
