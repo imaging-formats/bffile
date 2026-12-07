@@ -242,7 +242,7 @@ class LazyBioArray:
         self,
         *,
         chunks: str | tuple = "auto",
-        tile_size: tuple[int, int] | str | None = None,
+        tile_size: tuple[int, int] | Literal["auto"] | None = None,
     ) -> dask.array.Array:
         """Create dask array for lazy computation on Bio-Formats data.
 

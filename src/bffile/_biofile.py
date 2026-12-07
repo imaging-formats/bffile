@@ -639,7 +639,7 @@ class BioFile(Sequence[Series]):
         resolution: int = 0,
         *,
         chunks: str | tuple = "auto",
-        tile_size: tuple[int, int] | str | None = None,
+        tile_size: tuple[int, int] | Literal["auto"] | None = None,
     ) -> dask.array.Array:
         """Create dask array for lazy computation on Bio-Formats data.
 
@@ -663,7 +663,8 @@ class BioFile(Sequence[Series]):
         tile_size : tuple[int, int] or "auto", optional
             Tile-based chunking for Y,X dimensions (T,C,Z get chunks of 1).
             - (512, 512): Use 512x512 tiles
-            - "auto": Query Bio-Formats optimal tile size
+            - "auto": tiles follow the reader's optimal tile size, grouped
+              up to 512 pixels a side.
             Mutually exclusive with chunks.
 
         Returns

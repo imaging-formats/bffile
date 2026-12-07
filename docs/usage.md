@@ -428,6 +428,10 @@ with BioFile("image.nd2") as bf:
     darr = bf.to_dask(tile_size="auto")           # query Bio-Formats for optimal size
 ```
 
+With `tile_size="auto"`, chunks follow the reader's optimal tile size and native tile
+boundaries (as reported by Bio-Formats), but with additional grouping of small tiles 
+up to 512 pixels a side.
+
 !!! note "Dask is optional"
     Dask is not installed by default. Install it with:
 
