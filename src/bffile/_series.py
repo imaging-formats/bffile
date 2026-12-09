@@ -103,7 +103,7 @@ class Series:
         resolution: int = 0,
         *,
         chunks: str | tuple = "auto",
-        tile_size: tuple[int, int] | str | None = None,
+        tile_size: tuple[int, int] | Literal["auto"] | None = None,
     ) -> dask.array.Array:
         """Create a dask array for this series.
 
@@ -115,6 +115,8 @@ class Series:
             Chunk specification, by default "auto".
         tile_size : tuple[int, int] or "auto", optional
             Tile-based chunking for Y,X dimensions.
+            If "auto", tiles follow the reader's optimal tile size,
+            grouped up to 512 pixels a side.
         """
         lazy = self.as_array(resolution=resolution)
         return lazy.to_dask(chunks=chunks, tile_size=tile_size)
