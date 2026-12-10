@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import math
+import threading
 from itertools import product
 from typing import TYPE_CHECKING, Any, Literal, TypeAlias, cast
 
 import numpy as np
 
+from bffile._reader_pool import run_parallel
 from bffile._utils import get_dask_tile_chunks
 
 if TYPE_CHECKING:
@@ -19,6 +21,10 @@ if TYPE_CHECKING:
     from bffile._biofile import BioFile
     from bffile._zarr import BFArrayStore
 
+
+# Side, in pixels, of the regions one plane is split into for parallel reads
+# (a whole number of native tiles). 1024 beat 256 in benchmarks.
+PARALLEL_TILE_TARGET = 1024
 
 BoundsTCZYXS: TypeAlias = tuple[slice, slice, slice, slice, slice, slice]
 SqueezedTCZYXS: TypeAlias = tuple[bool, bool, bool, bool, bool, bool]
@@ -69,7 +75,8 @@ class LazyBioArray:
     -----
     - BioFile must remain open while using this array
     - Step indexing (`arr[::2]`), fancy indexing, and boolean masks not supported
-    - Not thread-safe: create separate BioFile instances per thread
+    - Thread-safe. With `BioFile(max_readers=N)`, large reads are split across
+      up to N Java readers
     """
 
     __slots__ = (
@@ -247,7 +254,8 @@ class LazyBioArray:
         """Create dask array for lazy computation on Bio-Formats data.
 
         Returns a dask array in TCZYX[r] order that wraps this lazy array.
-        Uses single-threaded scheduler for Bio-Formats thread safety.
+        Chunks are read in parallel on up to `max_readers` Java readers of the
+        `BioFile`.
 
         Parameters
         ----------
@@ -628,41 +636,107 @@ class LazyBioArray:
             return
 
         bf = self._biofile
-        # Acquire lock once for entire batch read.  Lock *before* ensure_open, so
-        # concurrent reads of a closed file can't close it under each other.
-        with bf._lock, bf.ensure_open():
-            # Set series and resolution once at start (not on every iteration)
-            reader = bf._ensure_java_reader()
-            reader.setSeries(self._series)
-            reader.setResolution(self._resolution)
-            meta = self._meta
-            read_plane = bf._read_plane
+        meta = self._meta
+        series, resolution = self._series, self._resolution
+        read_plane = bf._read_plane
+        # Pre-compute specialized writer to avoid tuple building on each write
+        write_plane = _make_plane_writer(output, t_squee, c_squee, z_squee)
 
-            # Pre-compute specialized writer to avoid tuple building on each write
-            write_plane = _make_plane_writer(output, t_squee, c_squee, z_squee)
+        s_index: int | slice | None = None
+        if meta.shape.rgb > 1:
+            s_index = s_slice.indices(meta.shape.rgb)[0] if s_squee else s_slice
+        post = _make_plane_post(s_index, y_squee, x_squee)
 
-            s_index: int | slice | None = None
-            if self._meta.shape.rgb > 1:
-                if s_squee:
-                    s_index = s_slice.indices(self._meta.shape.rgb)[0]
-                else:
-                    s_index = s_slice
+        planes = list(
+            product(enumerate(t_range), enumerate(c_range), enumerate(z_range))
+        )
+        with bf.ensure_open():
+            jobs = None
+            if bf._max_readers > 1:
+                jobs = self._parallel_jobs(
+                    planes, (y_start, y_stop), (x_start, x_stop), write_plane, post
+                )
+            if jobs:
+                run_parallel(jobs, bf._max_readers)
+                return
 
-            for (ti, t), (ci, c), (zi, z) in product(
-                enumerate(t_range),
-                enumerate(c_range),
-                enumerate(z_range),
-            ):
-                plane = read_plane(reader, meta, t, c, z, y_slice, x_slice)
-                if s_index is not None:
-                    plane = plane[..., s_index]
-                if y_squee:  # y squeezed: drop axis 0
-                    plane = plane[0]
-                    if x_squee:  # x now at axis 0 after y dropped
-                        plane = plane[0]
-                elif x_squee:  # only x squeezed: drop axis 1
-                    plane = plane[:, 0]
-                write_plane(ti, ci, zi, plane)
+            with bf._lease() as reader:
+                # Set series and resolution once at start (not on every iteration)
+                reader.setSeries(series)
+                reader.setResolution(resolution)
+                for (ti, t), (ci, c), (zi, z) in planes:
+                    plane = read_plane(reader, meta, t, c, z, y_slice, x_slice)
+                    write_plane(ti, ci, zi, post(plane))
+
+    def _parallel_jobs(
+        self,
+        planes: list[tuple[tuple[int, int], ...]],
+        y_bounds: tuple[int, int],
+        x_bounds: tuple[int, int],
+        write_plane: Callable[[int, int, int, np.ndarray], None],
+        post: Callable[[np.ndarray], np.ndarray],
+    ) -> list[Callable[[], None]] | None:
+        """Split a read into jobs for several readers, or None to read serially.
+
+        Several planes are split by plane. One plane is split into regions
+        aligned to the reader's tile grid, but only for readers with tiles
+        narrower than the image: other readers (e.g. compressed ND2) decode the
+        whole plane for any region, so splitting them is slower.
+        """
+        bf, meta = self._biofile, self._meta
+        series, resolution = self._series, self._resolution
+        (y0, y1), (x0, x1) = y_bounds, x_bounds
+        y_slice, x_slice = slice(y0, y1), slice(x0, x1)
+
+        def read(t: int, c: int, z: int, ys: slice, xs: slice) -> np.ndarray:
+            with bf._lease() as reader:
+                reader.setSeries(series)
+                reader.setResolution(resolution)
+                return bf._read_plane(reader, meta, t, c, z, ys, xs)
+
+        if len(planes) > 1:
+
+            def plane_job(p: tuple[tuple[int, int], ...]) -> Callable[[], None]:
+                (ti, t), (ci, c), (zi, z) = p
+                return lambda: write_plane(
+                    ti, ci, zi, post(read(t, c, z, y_slice, x_slice))
+                )
+
+            return [plane_job(p) for p in planes]
+
+        th, tw = bf._optimal_tile_size(series, resolution)
+        if th <= 0 or tw <= 0 or tw >= meta.shape.x:
+            return None
+        th *= max(1, PARALLEL_TILE_TARGET // th)
+        tw *= max(1, PARALLEL_TILE_TARGET // tw)
+        regions = [
+            (max(y0, a), min(y1, a + th), max(x0, b), min(x1, b + tw))
+            for a in range(y0 - y0 % th, y1, th)
+            for b in range(x0 - x0 % tw, x1, tw)
+        ]
+        if len(regions) < 2:
+            return None
+
+        ((ti, t), (ci, c), (zi, z)) = planes[0]
+        rgb = (meta.shape.rgb,) if meta.shape.rgb > 1 else ()
+        full = np.empty((y1 - y0, x1 - x0, *rgb), dtype=meta.dtype)
+        remaining = [len(regions)]
+        lock = threading.Lock()
+
+        def region_job(a: int, b: int, c0: int, d: int) -> Callable[[], None]:
+            def job() -> None:
+                full[a - y0 : b - y0, c0 - x0 : d - x0] = read(
+                    t, c, z, slice(a, b), slice(c0, d)
+                )
+                with lock:
+                    remaining[0] -= 1
+                    done = remaining[0] == 0
+                if done:  # last region: post-process the whole plane once
+                    write_plane(ti, ci, zi, post(full))
+
+            return job
+
+        return [region_job(*r) for r in regions]
 
 
 class _DaskSource:
@@ -683,6 +757,25 @@ class _DaskSource:
 
     def __getitem__(self, key: Any) -> np.ndarray:
         return np.asarray(self._arr[key])
+
+
+def _make_plane_post(
+    s_index: int | slice | None, drop_y: bool, drop_x: bool
+) -> Callable[[np.ndarray], np.ndarray]:
+    """Return a function selecting RGB samples and dropping squeezed Y/X axes."""
+
+    def post(plane: np.ndarray) -> np.ndarray:
+        if s_index is not None:
+            plane = plane[..., s_index]
+        if drop_y:  # y squeezed: drop axis 0
+            plane = plane[0]
+            if drop_x:  # x now at axis 0 after y dropped
+                plane = plane[0]
+        elif drop_x:  # only x squeezed: drop axis 1
+            plane = plane[:, 0]
+        return plane
+
+    return post
 
 
 def _make_plane_writer(

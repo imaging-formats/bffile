@@ -28,6 +28,7 @@ jobs:
         java${{ matrix.java-version }}
         ${{ matrix.bioformats-version && format('bf{0}', matrix.bioformats-version) || '' }}
         ${{ matrix.resolution != 'highest' && matrix.resolution || '' }}
+        ${{ matrix.max-readers && format('readers{0}', matrix.max-readers) || '' }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -73,6 +74,15 @@ jobs:
             python-version: "3.13"
             java-version: "21"
             resolution: "lowest-direct"
+          # every test with a reader pool (BioFile(max_readers=4) by default)
+          - os: ubuntu-latest
+            python-version: "3.13"
+            java-version: "21"
+            max-readers: "4"
+          - os: macos-latest
+            python-version: "3.13"
+            java-version: "21"
+            max-readers: "4"
 
     steps:
       - uses: actions/checkout@v7
@@ -110,12 +120,13 @@ jobs:
         env:
           BFF_JAVA_VERSION: ${{ matrix.java-version }}
           BIOFORMATS_VERSION: ${{matrix.bioformats-version}}
+          BFFILE_TEST_MAX_READERS: ${{ matrix.max-readers }}
           PYTEST_ADDOPTS: ${{ matrix.resolution == 'lowest-direct' && '-W ignore' || '' }}
 
       - name: Upload coverage
         uses: actions/upload-artifact@v7
         with:
-          name: covreport-${{ matrix.os }}-py${{ matrix.python-version }}-${{ matrix.bioformats-version }}-${{ matrix.java-version }}-${{ matrix.resolution }}-${{ matrix.group}}
+          name: covreport-${{ matrix.os }}-py${{ matrix.python-version }}-${{ matrix.bioformats-version }}-${{ matrix.java-version }}-${{ matrix.resolution }}-${{ matrix.group}}-${{ matrix.max-readers }}
           path: ./.coverage*
           include-hidden-files: true
 

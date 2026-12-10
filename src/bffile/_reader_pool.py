@@ -1,0 +1,288 @@
+"""Pool of Java readers for one file, so reads can run in parallel."""
+
+from __future__ import annotations
+
+import threading
+import warnings
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager, suppress
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Iterator
+
+    from loci.formats import IFormatReader
+
+# Helper threads for splitting one read across readers (see `run_parallel`).
+_EXECUTOR = ThreadPoolExecutor(thread_name_prefix="bffile-read")
+
+
+def core_signature(reader: IFormatReader) -> list[tuple]:
+    """Core metadata fields that must match between the main and extra readers."""
+    return [
+        (
+            c.sizeX,
+            c.sizeY,
+            c.sizeZ,
+            c.sizeC,
+            c.sizeT,
+            c.pixelType,
+            c.imageCount,
+            str(c.dimensionOrder),
+            c.rgb,
+            c.interleaved,
+            c.indexed,
+            c.falseColor,
+            c.resolutionCount,
+            c.littleEndian,
+        )
+        for c in reader.getCoreMetadataList()  # type: ignore[attr-defined]
+    ]
+
+
+class ReaderPool:
+    """The main reader plus up to `max_readers - 1` lazily created extra readers.
+
+    Every Java call that depends on reader state (`setSeries`, `openBytes`, ...)
+    must happen inside a lease, so no two threads ever share a reader.
+
+    The pool also owns suspending (`suspend`) and reopening (`reopen`) the
+    readers, so these never overlap a lease. While suspended, every lease gets
+    the main reader (Bio-Formats can still read through it), and extra readers
+    stay closed until the next `reopen`.
+    """
+
+    def __init__(
+        self,
+        main: IFormatReader,
+        factory: Callable[[], IFormatReader],
+        max_readers: int,
+    ) -> None:
+        self.main = main
+        self.max_readers = max_readers
+        # Shared with the BioFile's finalizer: always holds every live reader.
+        self.all: list[IFormatReader] = [main]
+        self._factory = factory
+        self._sig = core_signature(main) if max_readers > 1 else None
+        self._cond = threading.Condition()
+        self._idle: deque[IFormatReader] = deque([main])  # main always leftmost
+        self._suspended: list[IFormatReader] = []  # extra readers to reopen
+        self._creating = 0
+        self._out = 0
+        self._closing = False
+        self._grow = max_readers > 1
+        self._warned = False
+        self._local = threading.local()
+        self.is_open = True
+        self.destroyed = False
+
+    # ------------------------------------------------------------------ leases
+
+    @contextmanager
+    def lease(self, main_only: bool = False) -> Iterator[IFormatReader]:
+        """Borrow a reader for the duration of the block."""
+        reader = self.acquire(main_only)
+        try:
+            yield reader
+        finally:
+            self.release(reader)
+
+    def acquire(self, main_only: bool = False) -> IFormatReader:
+        held = self._held()
+        # Re-entrancy: a nested lease in the same thread reuses the held reader,
+        # rather than waiting forever on itself.
+        if main_only and any(r is self.main for r in held):
+            held.append(self.main)
+            return self.main
+        if not main_only and held:
+            held.append(held[-1])
+            return held[-1]
+
+        while True:
+            reader, create = self._take(main_only)
+            if create:
+                reader = self._create()
+            elif any(r is reader for r in self._suspended):
+                reader = self._reopen_extra(reader)
+            if reader is not None:
+                held.append(reader)
+                return reader
+
+    def release(self, reader: IFormatReader) -> None:
+        held = self._held()
+        held.pop()
+        if any(r is reader for r in held):
+            return  # still held by an outer (re-entrant) lease
+        with self._cond:
+            self._out -= 1
+            if reader is self.main:
+                self._idle.appendleft(reader)
+            else:
+                self._idle.append(reader)
+            self._cond.notify_all()
+
+    # --------------------------------------------------------------- lifecycle
+
+    def suspend(self) -> None:
+        """Wait for all leases, then close file handles of every reader."""
+        with self._drained():
+            self.is_open = False
+            for r in self.all:
+                if r is self.main or any(r is s for s in self._suspended):
+                    continue
+                try:
+                    r.close(True)  # fileOnly: keep parsed state for reopenFile()
+                    self._suspended.append(r)
+                except Exception:
+                    self._discard(r)
+            self.main.close(True)
+
+    def reopen(self) -> None:
+        """Reopen the main reader; extra readers reopen when next leased."""
+        with self._drained():
+            self.main.reopenFile()
+            self.is_open = True
+
+    def destroy(self) -> None:
+        """Wait for all leases, then close every extra reader for good.
+
+        The main reader is left to the caller (it is still in `all`).
+        """
+        with self._drained():
+            self.is_open = False
+            self.destroyed = True
+            for r in list(self.all):
+                if r is not self.main:
+                    self._discard(r)
+
+    @contextmanager
+    def _drained(self) -> Iterator[None]:
+        if self._held():
+            raise RuntimeError("Cannot close a BioFile while reading from it.")
+        with self._cond:
+            while self._closing:
+                self._cond.wait()
+            self._closing = True
+            try:
+                while self._out or self._creating:
+                    self._cond.wait()
+                yield
+            finally:
+                self._closing = False
+                self._cond.notify_all()
+
+    # ---------------------------------------------------------------- internal
+
+    def _held(self) -> list[IFormatReader]:
+        try:
+            return self._local.held
+        except AttributeError:
+            self._local.held = held = []
+            return held
+
+    def _take(self, main_only: bool) -> tuple[Any, bool]:
+        """Pop an idle reader, or reserve a slot to create one (`(None, True)`)."""
+        with self._cond:
+            while True:
+                if self._closing:
+                    pass
+                elif self.destroyed:
+                    raise RuntimeError("File not open - call open() first")
+                elif main_only or not self.is_open:
+                    if self._idle and self._idle[0] is self.main:
+                        self._out += 1
+                        return self._idle.popleft(), False
+                elif self._idle:
+                    # Pop from the right, so extra readers are used before main.
+                    self._out += 1
+                    return self._idle.pop(), False
+                elif self._grow and len(self.all) + self._creating < self.max_readers:
+                    self._creating += 1
+                    return None, True
+                self._cond.wait()
+
+    def _create(self) -> IFormatReader | None:
+        try:
+            reader = self._factory()
+            try:
+                same = core_signature(reader) == self._sig
+            except Exception:
+                same = False
+            if not same:
+                with suppress(Exception):
+                    reader.close()
+                raise RuntimeError("its core metadata differs from the main reader")
+        except Exception as e:
+            with self._cond:
+                self._creating -= 1
+                self._grow = False
+                warn = not self._warned
+                self._warned = True
+                self._cond.notify_all()
+            if warn:
+                warnings.warn(
+                    f"bffile: could not create an extra reader ({e}); "
+                    f"continuing with {len(self.all)} reader(s).",
+                    RuntimeWarning,
+                    stacklevel=5,
+                )
+            return None
+        with self._cond:
+            self._creating -= 1
+            self.all.append(reader)
+            self._out += 1
+        return reader
+
+    def _reopen_extra(self, reader: IFormatReader) -> IFormatReader | None:
+        try:
+            reader.reopenFile()
+        except Exception:
+            with self._cond:
+                self._out -= 1
+                self._discard(reader)
+                self._cond.notify_all()
+            return None
+        with self._cond:
+            self._suspended = [r for r in self._suspended if r is not reader]
+        return reader
+
+    def _discard(self, reader: IFormatReader) -> None:
+        """Close an idle or leased extra reader and forget it (caller holds _cond)."""
+        self.all[:] = [r for r in self.all if r is not reader]
+        self._idle = deque(r for r in self._idle if r is not reader)
+        self._suspended = [r for r in self._suspended if r is not reader]
+        with suppress(Exception):
+            reader.close()
+
+
+def run_parallel(jobs: list[Callable[[], None]], max_workers: int) -> None:
+    """Run `jobs` on up to `max_workers` threads, including the calling thread.
+
+    All threads pull from one shared queue. The first exception is re-raised
+    here, after every running job has finished.
+    """
+    queue = deque(jobs)
+    errors: list[BaseException] = []
+
+    def work() -> None:
+        while not errors:
+            try:
+                job = queue.popleft()
+            except IndexError:
+                return
+            try:
+                job()
+            except BaseException as e:
+                errors.append(e)
+
+    n_helpers = min(len(jobs), max_workers) - 1
+    futures = [_EXECUTOR.submit(work) for _ in range(n_helpers)]
+    try:
+        work()
+    finally:
+        for f in futures:
+            if not f.cancel():
+                f.result()
+    if errors:
+        raise errors[0]
