@@ -119,6 +119,45 @@ jobs:
           path: ./.coverage*
           include-hidden-files: true
 
+  test-bioio:
+    name: Test bioio-bioformats (latest release)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: bffile # sibling dirs, so pytest doesn't use bffile's config
+          fetch-depth: 0 # tags for hatch-vcs (bioio requires bffile>=0.1.1)
+      - name: Get latest bioio-bioformats release
+        id: bioio
+        run: echo "tag=$(gh release view -R bioio-devs/bioio-bioformats --json tagName -q .tagName)" >> "$GITHUB_OUTPUT"
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - uses: actions/checkout@v7
+        with:
+          repository: bioio-devs/bioio-bioformats
+          ref: ${{ steps.bioio.outputs.tag }}
+          path: bioio-bioformats
+      # restore/save split (vs actions/cache) so the cache is saved even if tests fail
+      - uses: actions/cache/restore@v6
+        id: lfs-cache
+        with:
+          path: bioio-bioformats/.git/lfs
+          key: bioio-lfs-${{ steps.bioio.outputs.tag }}
+      - name: Pull LFS test resources
+        working-directory: bioio-bioformats
+        run: git lfs install --local && git lfs pull
+      - if: steps.lfs-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: bioio-bioformats/.git/lfs
+          key: ${{ steps.lfs-cache.outputs.cache-primary-key }}
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          python-version: "3.13"
+          activate-environment: true
+      - run: uv pip install ./bffile "./bioio-bioformats[test]"
+      - run: pytest bioio-bioformats/bioio_bioformats/tests
+
   upload_coverage:
     if: always()
     needs: [test]
