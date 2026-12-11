@@ -8,6 +8,8 @@ from typing import TYPE_CHECKING, Any, Literal, TypeAlias, cast
 
 import numpy as np
 
+from bffile._biofile import AUTO_TILE_TARGET, MAX_JAVA_ARRAY_SIZE, _java_heap_budget
+from bffile._reader_pool import run_parallel
 from bffile._utils import get_dask_tile_chunks
 
 if TYPE_CHECKING:
@@ -19,6 +21,10 @@ if TYPE_CHECKING:
     from bffile._biofile import BioFile
     from bffile._zarr import BFArrayStore
 
+
+# Planes are split into at most about this many regions per reader: enough to
+# keep the readers busy, few enough to keep the per-call cost down.
+PARALLEL_CHUNKS_PER_READER = 4
 
 BoundsTCZYXS: TypeAlias = tuple[slice, slice, slice, slice, slice, slice]
 SqueezedTCZYXS: TypeAlias = tuple[bool, bool, bool, bool, bool, bool]
@@ -69,7 +75,8 @@ class LazyBioArray:
     -----
     - BioFile must remain open while using this array
     - Step indexing (`arr[::2]`), fancy indexing, and boolean masks not supported
-    - Not thread-safe: create separate BioFile instances per thread
+    - Thread-safe. With `BioFile(max_readers=N)`, large reads are split across
+      up to N Java readers
     """
 
     __slots__ = (
@@ -247,7 +254,8 @@ class LazyBioArray:
         """Create dask array for lazy computation on Bio-Formats data.
 
         Returns a dask array in TCZYX[r] order that wraps this lazy array.
-        Uses single-threaded scheduler for Bio-Formats thread safety.
+        Chunks are read in parallel on up to `max_readers` Java readers of the
+        `BioFile`.
 
         Parameters
         ----------
@@ -628,41 +636,104 @@ class LazyBioArray:
             return
 
         bf = self._biofile
-        # Acquire lock once for entire batch read.  Lock *before* ensure_open, so
-        # concurrent reads of a closed file can't close it under each other.
-        with bf._lock, bf.ensure_open():
-            # Set series and resolution once at start (not on every iteration)
-            reader = bf._ensure_java_reader()
-            reader.setSeries(self._series)
-            reader.setResolution(self._resolution)
-            meta = self._meta
-            read_plane = bf._read_plane
+        meta = self._meta
+        series, resolution = self._series, self._resolution
+        read_plane = bf._read_plane
+        # Pre-compute specialized writer to avoid tuple building on each write
+        write_plane = _make_plane_writer(output, t_squee, c_squee, z_squee)
 
-            # Pre-compute specialized writer to avoid tuple building on each write
-            write_plane = _make_plane_writer(output, t_squee, c_squee, z_squee)
+        s_index: int | slice | None = None
+        if meta.shape.rgb > 1:
+            s_index = s_slice.indices(meta.shape.rgb)[0] if s_squee else s_slice
+        post = _make_plane_post(s_index, y_squee, x_squee)
 
-            s_index: int | slice | None = None
-            if self._meta.shape.rgb > 1:
-                if s_squee:
-                    s_index = s_slice.indices(self._meta.shape.rgb)[0]
-                else:
-                    s_index = s_slice
-
-            for (ti, t), (ci, c), (zi, z) in product(
-                enumerate(t_range),
-                enumerate(c_range),
-                enumerate(z_range),
+        planes = list(
+            product(enumerate(t_range), enumerate(c_range), enumerate(z_range))
+        )
+        with bf.ensure_open():
+            if bf._max_readers > 1 and (
+                split := self._parallel_jobs(
+                    planes,
+                    (y_start, y_stop),
+                    (x_start, x_stop),
+                    output,
+                    squeezed,
+                    s_index,
+                )
             ):
-                plane = read_plane(reader, meta, t, c, z, y_slice, x_slice)
+                run_parallel(*split)
+                return
+
+            with bf._lease() as reader:
+                # Set series and resolution once at start (not on every iteration)
+                reader.setSeries(series)
+                reader.setResolution(resolution)
+                for (ti, t), (ci, c), (zi, z) in planes:
+                    plane = read_plane(reader, meta, t, c, z, y_slice, x_slice)
+                    write_plane(ti, ci, zi, post(plane))
+
+    def _parallel_jobs(
+        self,
+        planes: list[tuple[tuple[int, int], ...]],
+        y_bounds: tuple[int, int],
+        x_bounds: tuple[int, int],
+        output: np.ndarray,
+        squeezed: SqueezedTCZYXS,
+        s_index: int | slice | None,
+    ) -> tuple[list[Callable[[], None]], int] | None:
+        """Split a read into jobs and a number of readers, or None to read serially.
+
+        With at least as many planes as readers, each plane is one job. Otherwise
+        planes are also split into regions on the reader's tile grid, but only for
+        readers with tiles narrower than the image: other readers (e.g.
+        compressed ND2) decode the whole plane for any region, so splitting them
+        is slower. Only as many readers as fit in the Java heap are used.
+        """
+        bf, meta = self._biofile, self._meta
+        series, resolution = self._series, self._resolution
+        (y0, y1), (x0, x1) = y_bounds, x_bounds
+        n_readers = bf._max_readers
+
+        regions = [(y0, y1, x0, x1)]
+        if len(planes) < n_readers:
+            th, tw = bf._optimal_tile_size(series, resolution)
+            max_chunks = -(-PARALLEL_CHUNKS_PER_READER * n_readers // len(planes))
+            regions = _split_region(y0, y1, x0, x1, th, tw, meta.shape.x, max_chunks)
+        if len(planes) * len(regions) < 2:
+            return None
+
+        # Each reader holds one job's pixels in a Java array, so like a serial read
+        # (see `BioFile._calculate_tile_height`), use only as many readers as fit
+        # in the heap. Larger jobs are read in tiles already sized for that.
+        pixels = max((b - a) * (d - c) for a, b, c, d in regions)
+        job_bytes = pixels * meta.dtype.itemsize * meta.shape.rgb
+        if job_bytes <= MAX_JAVA_ARRAY_SIZE:
+            n_readers = min(n_readers, _java_heap_budget() // job_bytes)
+            if n_readers < 2:
+                return None
+
+        # a view of `output` with its squeezed T, C, Z, Y, X back as length-1 axes
+        out = output[tuple(np.newaxis if sq else slice(None) for sq in squeezed[:5])]
+
+        def job(
+            p: tuple[tuple[int, int], ...], a: int, b: int, c0: int, d: int
+        ) -> Callable[[], None]:
+            (ti, t), (ci, c), (zi, z) = p
+
+            def read() -> None:
+                with bf._lease() as reader:
+                    reader.setSeries(series)
+                    reader.setResolution(resolution)
+                    plane = bf._read_plane(
+                        reader, meta, t, c, z, slice(a, b), slice(c0, d)
+                    )
                 if s_index is not None:
                     plane = plane[..., s_index]
-                if y_squee:  # y squeezed: drop axis 0
-                    plane = plane[0]
-                    if x_squee:  # x now at axis 0 after y dropped
-                        plane = plane[0]
-                elif x_squee:  # only x squeezed: drop axis 1
-                    plane = plane[:, 0]
-                write_plane(ti, ci, zi, plane)
+                out[ti, ci, zi, a - y0 : b - y0, c0 - x0 : d - x0] = plane
+
+            return read
+
+        return [job(p, *r) for p in planes for r in regions], n_readers
 
 
 class _DaskSource:
@@ -685,6 +756,25 @@ class _DaskSource:
         return np.asarray(self._arr[key])
 
 
+def _make_plane_post(
+    s_index: int | slice | None, drop_y: bool, drop_x: bool
+) -> Callable[[np.ndarray], np.ndarray]:
+    """Return a function selecting RGB samples and dropping squeezed Y/X axes."""
+
+    def post(plane: np.ndarray) -> np.ndarray:
+        if s_index is not None:
+            plane = plane[..., s_index]
+        if drop_y:  # y squeezed: drop axis 0
+            plane = plane[0]
+            if drop_x:  # x now at axis 0 after y dropped
+                plane = plane[0]
+        elif drop_x:  # only x squeezed: drop axis 1
+            plane = plane[:, 0]
+        return plane
+
+    return post
+
+
 def _make_plane_writer(
     output: np.ndarray, drop_t: bool, drop_c: bool, drop_z: bool
 ) -> Callable[[int, int, int, np.ndarray], None]:
@@ -705,6 +795,44 @@ def _make_plane_writer(
             return lambda t, c, z, plane: output.__setitem__((z,), plane)
         case (True, True, True):
             return lambda t, c, z, plane: output.__setitem__(Ellipsis, plane)
+
+
+def _split_region(
+    y0: int,
+    y1: int,
+    x0: int,
+    x1: int,
+    tile_h: int,
+    tile_w: int,
+    size_x: int,
+    max_chunks: int,
+) -> list[tuple[int, int, int, int]]:
+    """Split a region into `(y0, y1, x0, x1)` chunks on the native tile grid.
+
+    Only images tiled in X are split. Chunks start at the `tile_size="auto"`
+    size (`AUTO_TILE_TARGET`, in whole tiles) and double in height or width
+    until there are at most `max_chunks`. Starting there means a dask or zarr
+    chunk of the auto size is never split again. Adapted from
+    @psobolewskiPhD's parallel-region-reads branch.
+    """
+    if tile_h <= 0 or not 0 < tile_w < size_x:
+        return [(y0, y1, x0, x1)]
+    ch = tile_h * max(1, AUTO_TILE_TARGET // tile_h)
+    cw = tile_w * max(1, AUTO_TILE_TARGET // tile_w)
+    while True:
+        rows = (y1 - 1) // ch - y0 // ch + 1
+        cols = (x1 - 1) // cw - x0 // cw + 1
+        if rows * cols <= max(1, max_chunks):
+            break
+        if rows >= cols:
+            ch *= 2
+        else:
+            cw *= 2
+    return [
+        (max(y, y0), min(y + ch, y1), max(x, x0), min(x + cw, x1))
+        for y in range(y0 - y0 % ch, y1, ch)
+        for x in range(x0 - x0 % cw, x1, cw)
+    ]
 
 
 def _compose_index(

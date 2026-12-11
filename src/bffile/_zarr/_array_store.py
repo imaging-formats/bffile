@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import math
 from itertools import compress, product
@@ -234,6 +235,10 @@ class BFArrayStore(ReadOnlyStore):
         # Return only TCZYX (first 5), dropping RGB coordinate if present
         return tuple(full_indices[:5])  # type: ignore[return-value]
 
+    def _read_chunk_open(self, coords: tuple[int, int, int, int, int]) -> bytes:
+        with self._biofile.ensure_open():
+            return self._read_chunk(coords)
+
     def _read_chunk(self, coords: tuple[int, int, int, int, int]) -> bytes:
         """Read a chunk by its key and return raw bytes."""
         # A chunk holds all RGB samples, so its C index is the Bio-Formats channel
@@ -298,8 +303,9 @@ class BFArrayStore(ReadOnlyStore):
         if key == "zarr.json":
             data = self._array_metadata()
         elif (coords := self._parse_chunk_key(key)) is not None:
-            with self._biofile.ensure_open():
-                data = self._read_chunk(coords)
+            # read in a thread: keeps the event loop free, and lets zarr's
+            # concurrent requests run in parallel on the BioFile's readers
+            data = await asyncio.to_thread(self._read_chunk_open, coords)
         else:
             return None
 

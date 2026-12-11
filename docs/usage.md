@@ -443,6 +443,47 @@ up to 512 pixels a side.
     pip install bffile[dask]
     ```
 
+## Parallel reads
+
+Each Bio-Formats reader decodes on a single CPU core, and by default a
+`BioFile` has one reader.  Pass `max_readers` to let a `BioFile` read with
+several Java readers at once:
+
+```python
+with BioFile("image.nd2", max_readers=4) as bf:
+    data = np.asarray(bf.as_array())  # planes are read in parallel
+```
+
+Extra readers are created only when reads overlap, and they are shared by
+everything that reads from the `BioFile`:
+
+- **`LazyBioArray`**: a read of several planes is split by plane.  When there
+  are fewer planes than readers, planes are also split into tile-aligned
+  regions, but only for formats with real tiles narrower than the image (e.g.
+  whole-slide images like SVS).  Other formats decode the whole plane for any
+  region, so they are not split.  A read uses fewer readers if their planes
+  wouldn't fit in the Java heap at once.
+- **dask**: chunks are read in parallel by dask's threaded scheduler.
+- **zarr stores**: concurrent chunk requests are read in parallel.
+- **threads**: `read_plane()` and every other method can be called from
+  several threads on one `BioFile`.
+
+Values of 4-8 work well: reading a large region of a whole-slide image was
+about 5x faster with 8 readers.  The default, `max_readers=1`, keeps a single
+reader, and concurrent reads take turns.
+
+!!! note "Costs"
+    Each extra reader holds an open file handle and some memory (usually under
+    10 MB).  Keep the file open while reading: `close()` suspends the extra
+    readers, and `open()` reopens them cheaply.  For formats that can't reopen
+    (e.g. SVS), `close()` destroys them and they are rebuilt when next needed.
+
+!!! tip "JPype version"
+    Parallel reads scale better with JPype 1.8.1 or newer (about 6x at 8
+    readers, versus about 4x with JPype 1.6), because it throttles the
+    Python garbage collections that Java's garbage collector triggers, which
+    stall every reading thread.
+
 ## Metadata
 
 ### OME Metadata
