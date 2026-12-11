@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any, Literal, TypeAlias, cast
 
 import numpy as np
 
-from bffile._biofile import MAX_JAVA_ARRAY_SIZE, _java_heap_budget
+from bffile._biofile import AUTO_TILE_TARGET, MAX_JAVA_ARRAY_SIZE, _java_heap_budget
 from bffile._reader_pool import run_parallel
 from bffile._utils import get_dask_tile_chunks
 
@@ -22,10 +22,6 @@ if TYPE_CHECKING:
     from bffile._zarr import BFArrayStore
 
 
-# Minimum side, in pixels, of the regions a plane is split into for parallel
-# reads (a whole number of native tiles). 1024 beat 256 in benchmarks: every
-# openBytes() call has a fixed cost.
-PARALLEL_TILE_TARGET = 1024
 # Planes are split into at most about this many regions per reader: enough to
 # keep the readers busy, few enough to keep the per-call cost down.
 PARALLEL_CHUNKS_PER_READER = 4
@@ -813,14 +809,16 @@ def _split_region(
 ) -> list[tuple[int, int, int, int]]:
     """Split a region into `(y0, y1, x0, x1)` chunks on the native tile grid.
 
-    Only images tiled in X are split. Chunks start at `PARALLEL_TILE_TARGET`
-    (in whole tiles) and double in height or width until there are at most
-    `max_chunks`. Adapted from @psobolewskiPhD's parallel-region-reads branch.
+    Only images tiled in X are split. Chunks start at the `tile_size="auto"`
+    size (`AUTO_TILE_TARGET`, in whole tiles) and double in height or width
+    until there are at most `max_chunks`. Starting there means a dask or zarr
+    chunk of the auto size is never split again. Adapted from
+    @psobolewskiPhD's parallel-region-reads branch.
     """
     if tile_h <= 0 or not 0 < tile_w < size_x:
         return [(y0, y1, x0, x1)]
-    ch = tile_h * max(1, PARALLEL_TILE_TARGET // tile_h)
-    cw = tile_w * max(1, PARALLEL_TILE_TARGET // tile_w)
+    ch = tile_h * max(1, AUTO_TILE_TARGET // tile_h)
+    cw = tile_w * max(1, AUTO_TILE_TARGET // tile_w)
     while True:
         rows = (y1 - 1) // ch - y0 // ch + 1
         cols = (x1 - 1) // cw - x0 // cw + 1

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import gc
 import logging
+import math
 import pickle
 import random
 import sys
@@ -128,7 +129,7 @@ def test_parallel_reads_with_options(data_dir: Path) -> None:
 
 
 def test_split_within_plane_only_when_tiled(data_dir: Path) -> None:
-    # SVS has 256x256 tiles: one big plane is split into 1024x1024 regions
+    # SVS has 256x256 tiles: one big plane is split into tile-aligned regions
     with BioFile(data_dir / "CMU-1.svs", max_readers=1) as serial:
         expected = np.asarray(serial.as_array()[0, 0, 0, 1000:4000, 2000:5000])
     with BioFile(data_dir / "CMU-1.svs", max_readers=4) as bf:
@@ -328,20 +329,29 @@ def test_zarr_parallel_reads(data_dir: Path, monkeypatch: pytest.MonkeyPatch) ->
 
 
 def test_split_region() -> None:
-    # 256px tiles: chunks start at 1024px and double until at most 32
+    # 256px tiles: chunks start at 512px and double until at most 32
     chunks = _split_region(0, 8228, 0, 11500, 256, 256, 11500, max_chunks=32)
     assert 2 < len(chunks) <= 32
     covered = np.zeros((8228, 11500), dtype=np.uint8)
     for y0, y1, x0, x1 in chunks:
         covered[y0:y1, x0:x1] += 1
     assert (covered == 1).all()  # every pixel read exactly once
-    # a region already below the cap keeps 1024px chunks, on the tile grid
+    # a region already below the cap keeps 512px chunks, on the tile grid
     chunks = _split_region(100, 2000, 100, 2000, 256, 256, 11500, max_chunks=32)
-    assert chunks[0] == (100, 1024, 100, 1024)
-    assert len(chunks) == 4
+    assert chunks[0] == (100, 512, 100, 512)
+    assert len(chunks) == 16
     # images not tiled in X are never split
     assert _split_region(0, 500, 0, 500, 64, 500, 500, 32) == [(0, 500, 0, 500)]
     assert _split_region(0, 500, 0, 500, 0, 64, 500, 32) == [(0, 500, 0, 500)]
+
+
+def test_auto_chunks_are_not_split(data_dir: Path) -> None:
+    # each tile_size="auto" chunk is one region: one read per chunk
+    with BioFile(data_dir / "CMU-1.svs", max_readers=8) as bf:
+        darr = bf.to_dask(resolution=2, tile_size="auto")
+        calls = _count_calls(bf)
+        darr.compute()
+    assert calls[0] == math.prod(darr.numblocks)
 
 
 def test_few_planes_split_on_tile_grid(data_dir: Path) -> None:
