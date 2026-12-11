@@ -5,12 +5,13 @@ from __future__ import annotations
 import threading
 import warnings
 from collections import deque
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import contextmanager, suppress
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
+    from concurrent.futures import Future
 
     from loci.formats import IFormatReader
 
@@ -259,8 +260,9 @@ class ReaderPool:
 def run_parallel(jobs: list[Callable[[], None]], max_workers: int) -> None:
     """Run `jobs` on up to `max_workers` threads, including the calling thread.
 
-    All threads pull from one shared queue. The first exception is re-raised
-    here, after every running job has finished.
+    All threads pull from one shared queue. After an error or interrupt, the
+    others stop after their current job, and the first error is raised here
+    once every running job has finished.
     """
     queue = deque(jobs)
     errors: list[BaseException] = []
@@ -276,13 +278,37 @@ def run_parallel(jobs: list[Callable[[], None]], max_workers: int) -> None:
             except BaseException as e:
                 errors.append(e)
 
-    n_helpers = min(len(jobs), max_workers) - 1
-    futures = [_EXECUTOR.submit(work) for _ in range(n_helpers)]
+    futures: list[Future[None]] = []
+    for _ in range(min(len(jobs), max_workers) - 1):
+        try:
+            futures.append(_EXECUTOR.submit(work))
+        except RuntimeError:  # interpreter shutting down: no new threads
+            break
     try:
         work()
     finally:
-        for f in futures:
-            if not f.cancel():
-                f.result()
+        queue.clear()  # after an interrupt: helpers stop after their current job
+        # a helper that hasn't started is cancelled; Java calls can't be stopped,
+        # so wait for running ones, which hold readers and write to the output
+        _wait_for_all([f for f in futures if not f.cancel()])
     if errors:
-        raise errors[0]
+        error = errors[0]
+        # drop references to the error before raising it: a cycle through this
+        # frame would keep the jobs' data (e.g. the output) until garbage collection
+        errors.clear()
+        try:
+            raise error
+        finally:
+            del error
+
+
+def _wait_for_all(futures: list[Future[None]]) -> None:
+    """Wait until every future is done, even if interrupted (e.g. a second Ctrl-C).
+
+    An interrupt during the wait is raised once every future is done.
+    """
+    try:
+        wait(futures)
+    except BaseException:
+        _wait_for_all(futures)
+        raise

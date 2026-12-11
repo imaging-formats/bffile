@@ -457,10 +457,12 @@ with BioFile("image.nd2", max_readers=4) as bf:
 Extra readers are created only when reads overlap, and they are shared by
 everything that reads from the `BioFile`:
 
-- **`LazyBioArray`**: a read of several planes is split by plane.  A read of
-  one large plane is split into tile-aligned regions, but only for formats with
-  real tiles narrower than the image (e.g. whole-slide images like SVS).  Other
-  formats decode the whole plane for any region, so they are not split.
+- **`LazyBioArray`**: a read of several planes is split by plane.  When there
+  are fewer planes than readers, planes are also split into tile-aligned
+  regions, but only for formats with real tiles narrower than the image (e.g.
+  whole-slide images like SVS).  Other formats decode the whole plane for any
+  region, so they are not split.  A read uses fewer readers if their planes
+  wouldn't fit in the Java heap at once.
 - **dask**: chunks are read in parallel by dask's threaded scheduler.
 - **zarr stores**: concurrent chunk requests are read in parallel.
 - **threads**: `read_plane()` and every other method can be called from
@@ -477,9 +479,10 @@ reader, and concurrent reads take turns.
     (e.g. SVS), `close()` destroys them and they are rebuilt when next needed.
 
 !!! tip "JPype version"
-    Parallel reads scale better with JPype 1.8 or newer (about 6x at 8
-    readers, versus about 4x with JPype 1.6), because newer JPype forces fewer
-    Python garbage collections.
+    Parallel reads scale better with JPype 1.8.1 or newer (about 6x at 8
+    readers, versus about 4x with JPype 1.6), because it throttles the
+    Python garbage collections that Java's garbage collector triggers, which
+    stall every reading thread.
 
 ## Metadata
 

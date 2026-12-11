@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import gc
+import logging
 import pickle
 import random
 import sys
 import threading
 import time
+import weakref
 from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING, Any
 
@@ -16,7 +18,9 @@ import numpy as np
 import psutil
 import pytest
 
-from bffile import BioFile, _biofile
+from bffile import BioFile, _biofile, _lazy_array, _reader_pool
+from bffile._lazy_array import _split_region
+from bffile._reader_pool import run_parallel
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -321,3 +325,125 @@ def test_zarr_parallel_reads(data_dir: Path, monkeypatch: pytest.MonkeyPatch) ->
         np.testing.assert_array_equal(got, expected)
         assert loop_threads and not any(loop_threads)  # never on the event loop
         assert len(bf._pool.all) > 1  # type: ignore[union-attr]
+
+
+def test_split_region() -> None:
+    # 256px tiles: chunks start at 1024px and double until at most 32
+    chunks = _split_region(0, 8228, 0, 11500, 256, 256, 11500, max_chunks=32)
+    assert 2 < len(chunks) <= 32
+    covered = np.zeros((8228, 11500), dtype=np.uint8)
+    for y0, y1, x0, x1 in chunks:
+        covered[y0:y1, x0:x1] += 1
+    assert (covered == 1).all()  # every pixel read exactly once
+    # a region already below the cap keeps 1024px chunks, on the tile grid
+    chunks = _split_region(100, 2000, 100, 2000, 256, 256, 11500, max_chunks=32)
+    assert chunks[0] == (100, 1024, 100, 1024)
+    assert len(chunks) == 4
+    # images not tiled in X are never split
+    assert _split_region(0, 500, 0, 500, 64, 500, 500, 32) == [(0, 500, 0, 500)]
+    assert _split_region(0, 500, 0, 500, 0, 64, 500, 32) == [(0, 500, 0, 500)]
+
+
+def test_few_planes_split_on_tile_grid(data_dir: Path) -> None:
+    # 2 planes for 8 readers: each plane is also split into regions
+    with BioFile(data_dir / "CMU-1.svs", max_readers=1) as serial:
+        expected = np.asarray(serial.as_array(resolution=1)[0, 0, 0])
+    with BioFile(data_dir / "CMU-1.svs", max_readers=8) as bf:
+        arr = bf.as_array(resolution=1)
+        calls = _count_calls(bf)
+        got = np.asarray(arr[0, 0, 0])
+    np.testing.assert_array_equal(got, expected)
+    assert 8 < calls[0] <= 32
+
+
+def test_parallel_reads_fit_in_java_heap(
+    data_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    workers: list[int] = []
+
+    def spy(jobs: list, max_workers: int) -> None:
+        workers.append(max_workers)
+        run_parallel(jobs, max_workers)
+
+    monkeypatch.setattr(_lazy_array, "run_parallel", spy)
+    with BioFile(data_dir / "s_3_t_1_c_3_z_5.czi", max_readers=1) as serial:
+        expected = np.asarray(serial.as_array())
+    with BioFile(data_dir / "s_3_t_1_c_3_z_5.czi", max_readers=4) as bf:
+        arr = bf.as_array()
+        plane_bytes = arr.shape[-1] * arr.shape[-2] * arr.dtype.itemsize
+        # room for 2 planes at a time: 2 readers
+        monkeypatch.setattr(_lazy_array, "_java_heap_budget", lambda: 2 * plane_bytes)
+        np.testing.assert_array_equal(np.asarray(arr), expected)
+        assert workers == [2]
+        # room for 1: a serial read
+        monkeypatch.setattr(_lazy_array, "_java_heap_budget", lambda: plane_bytes)
+        np.testing.assert_array_equal(np.asarray(arr), expected)
+        assert workers == [2]
+
+
+def test_extra_readers_do_not_repeat_warnings(data_dir: Path) -> None:
+    records: list[logging.LogRecord] = []
+    handler = logging.Handler()
+    handler.emit = records.append  # type: ignore[method-assign]
+    logger = logging.getLogger("bffile")
+    logger.addHandler(handler)
+    counts = []
+    try:
+        for n in (1, 4):
+            records.clear()
+            with BioFile(data_dir / "XYZCS.lif", max_readers=n) as bf:
+                np.asarray(bf.as_array())
+            counts.append(sum(r.levelno >= logging.WARNING for r in records))
+    finally:
+        logger.removeHandler(handler)
+    assert counts[0] > 0  # the file does log warnings on open
+    assert counts[0] == counts[1]
+
+
+def test_run_parallel_without_threads(monkeypatch: pytest.MonkeyPatch) -> None:
+    # at interpreter shutdown no new threads start: the caller runs every job
+    def refuse(*args: Any) -> None:
+        raise RuntimeError("cannot schedule new futures after interpreter shutdown")
+
+    monkeypatch.setattr(_reader_pool._EXECUTOR, "submit", refuse)
+    threads: list[threading.Thread] = []
+    run_parallel([lambda: threads.append(threading.current_thread())] * 5, 4)
+    assert threads == [threading.current_thread()] * 5
+
+
+def test_run_parallel_stops_after_an_error() -> None:
+    ran: list[int] = []
+
+    def job(i: int) -> Callable[[], None]:
+        def run() -> None:
+            if i == 0:
+                raise ValueError("boom")
+            ran.append(i)
+
+        return run
+
+    with pytest.raises(ValueError, match="boom"):
+        run_parallel([job(i) for i in range(100)], 1)
+    assert ran == []
+
+
+def test_run_parallel_error_frees_job_data() -> None:
+    class Data:
+        pass
+
+    data = Data()
+    ref = weakref.ref(data)
+
+    def fail(d: Data = data) -> None:
+        raise ValueError("boom")
+
+    gc.disable()
+    try:
+        try:
+            run_parallel([fail] * 8, 4)
+        except ValueError:
+            pass
+        del data, fail
+        assert ref() is None  # no reference cycle keeps it until gc
+    finally:
+        gc.enable()

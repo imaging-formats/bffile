@@ -20,7 +20,7 @@ from bffile._core_metadata import CoreMetadata
 from bffile._series import Series
 
 from . import _utils
-from ._java_stuff import jtype_to_python, sync_java_log_level
+from ._java_stuff import jtype_to_python, quiet_java_log, sync_java_log_level
 from ._jimports import jimport
 from ._reader_pool import ReaderPool
 
@@ -1288,9 +1288,7 @@ class BioFile(Sequence[Series]):
 
         # Constraint 2: Available heap (with 80% safety margin), shared by up to
         # `max_readers` concurrent reads
-        rt = jimport("java.lang.Runtime").getRuntime()
-        available_heap = rt.maxMemory() - (rt.totalMemory() - rt.freeMemory())
-        max_heap_rows = int(available_heap * 0.8) // self._max_readers // row_bytes
+        max_heap_rows = _java_heap_budget() // self._max_readers // row_bytes
 
         return max(1, min(tile_height, max_heap_rows))
 
@@ -1472,6 +1470,12 @@ def _configure_reader(
     return r
 
 
+def _java_heap_budget() -> int:
+    """Bytes that reads may hold in Java arrays: 80% of the free Java heap."""
+    rt = jimport("java.lang.Runtime").getRuntime()
+    return int((rt.maxMemory() - (rt.totalMemory() - rt.freeMemory())) * 0.8)
+
+
 def _make_extra_reader(
     main: IFormatReader, path: str, options: Mapping[str, Any] | None
 ) -> IFormatReader:
@@ -1495,7 +1499,8 @@ def _make_extra_reader(
     new.setMetadataStore(jimport("loci.formats.meta.DummyMetadata")())
     new.setOriginalMetadataPopulated(False)
     try:
-        new.setId(path)
+        with quiet_java_log():  # it would repeat what the main reader logged
+            new.setId(path)
     except Exception:
         with suppress(Exception):
             new.close()

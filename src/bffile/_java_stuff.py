@@ -3,15 +3,19 @@ from __future__ import annotations
 import contextlib
 import logging
 import os
+import threading
 import warnings
 from datetime import UTC, datetime
 from functools import cache
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import jpype
 import scyjava
 import scyjava.config
 from jpype.types import JString
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
 
 MAVEN_COORDINATE = "ome:formats-gpl:RELEASE"
 
@@ -93,6 +97,21 @@ _JAVA_TO_PY_LEVEL = {
 }
 
 
+# set while this thread's Java log events below ERROR should be dropped
+_QUIET = threading.local()
+
+
+@contextlib.contextmanager
+def quiet_java_log() -> Iterator[None]:
+    """Drop Java log events below ERROR that this thread emits in the block."""
+    prev = getattr(_QUIET, "active", False)
+    _QUIET.active = True
+    try:
+        yield
+    finally:
+        _QUIET.active = prev
+
+
 def _java_root_logger() -> Any:
     """Return the Java root logger (a logback Logger, unless another SLF4J
     binding is on the classpath)."""
@@ -109,6 +128,9 @@ def redirect_java_logging(logger: logging.Logger | None = None) -> None:
             # event is an ILoggingEvent
             msg = str(event.getFormattedMessage())
             level = _JAVA_TO_PY_LEVEL.get(str(event.getLevel()), logging.INFO)
+            # logback appends on the thread that logged, so this is that thread's
+            if level < logging.ERROR and getattr(_QUIET, "active", False):
+                return
             # dispatch to Python logger
             _logger.log(level, msg)
 

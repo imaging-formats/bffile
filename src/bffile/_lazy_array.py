@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import math
-import threading
 from itertools import product
 from typing import TYPE_CHECKING, Any, Literal, TypeAlias, cast
 
 import numpy as np
 
+from bffile._biofile import MAX_JAVA_ARRAY_SIZE, _java_heap_budget
 from bffile._reader_pool import run_parallel
 from bffile._utils import get_dask_tile_chunks
 
@@ -22,9 +22,13 @@ if TYPE_CHECKING:
     from bffile._zarr import BFArrayStore
 
 
-# Side, in pixels, of the regions one plane is split into for parallel reads
-# (a whole number of native tiles). 1024 beat 256 in benchmarks.
+# Minimum side, in pixels, of the regions a plane is split into for parallel
+# reads (a whole number of native tiles). 1024 beat 256 in benchmarks: every
+# openBytes() call has a fixed cost.
 PARALLEL_TILE_TARGET = 1024
+# Planes are split into at most about this many regions per reader: enough to
+# keep the readers busy, few enough to keep the per-call cost down.
+PARALLEL_CHUNKS_PER_READER = 4
 
 BoundsTCZYXS: TypeAlias = tuple[slice, slice, slice, slice, slice, slice]
 SqueezedTCZYXS: TypeAlias = tuple[bool, bool, bool, bool, bool, bool]
@@ -651,13 +655,17 @@ class LazyBioArray:
             product(enumerate(t_range), enumerate(c_range), enumerate(z_range))
         )
         with bf.ensure_open():
-            jobs = None
-            if bf._max_readers > 1:
-                jobs = self._parallel_jobs(
-                    planes, (y_start, y_stop), (x_start, x_stop), write_plane, post
+            if bf._max_readers > 1 and (
+                split := self._parallel_jobs(
+                    planes,
+                    (y_start, y_stop),
+                    (x_start, x_stop),
+                    output,
+                    squeezed,
+                    s_index,
                 )
-            if jobs:
-                run_parallel(jobs, bf._max_readers)
+            ):
+                run_parallel(*split)
                 return
 
             with bf._lease() as reader:
@@ -673,70 +681,63 @@ class LazyBioArray:
         planes: list[tuple[tuple[int, int], ...]],
         y_bounds: tuple[int, int],
         x_bounds: tuple[int, int],
-        write_plane: Callable[[int, int, int, np.ndarray], None],
-        post: Callable[[np.ndarray], np.ndarray],
-    ) -> list[Callable[[], None]] | None:
-        """Split a read into jobs for several readers, or None to read serially.
+        output: np.ndarray,
+        squeezed: SqueezedTCZYXS,
+        s_index: int | slice | None,
+    ) -> tuple[list[Callable[[], None]], int] | None:
+        """Split a read into jobs and a number of readers, or None to read serially.
 
-        Several planes are split by plane. One plane is split into regions
-        aligned to the reader's tile grid, but only for readers with tiles
-        narrower than the image: other readers (e.g. compressed ND2) decode the
-        whole plane for any region, so splitting them is slower.
+        With at least as many planes as readers, each plane is one job. Otherwise
+        planes are also split into regions on the reader's tile grid, but only for
+        readers with tiles narrower than the image: other readers (e.g.
+        compressed ND2) decode the whole plane for any region, so splitting them
+        is slower. Only as many readers as fit in the Java heap are used.
         """
         bf, meta = self._biofile, self._meta
         series, resolution = self._series, self._resolution
         (y0, y1), (x0, x1) = y_bounds, x_bounds
-        y_slice, x_slice = slice(y0, y1), slice(x0, x1)
+        n_readers = bf._max_readers
 
-        def read(t: int, c: int, z: int, ys: slice, xs: slice) -> np.ndarray:
-            with bf._lease() as reader:
-                reader.setSeries(series)
-                reader.setResolution(resolution)
-                return bf._read_plane(reader, meta, t, c, z, ys, xs)
-
-        if len(planes) > 1:
-
-            def plane_job(p: tuple[tuple[int, int], ...]) -> Callable[[], None]:
-                (ti, t), (ci, c), (zi, z) = p
-                return lambda: write_plane(
-                    ti, ci, zi, post(read(t, c, z, y_slice, x_slice))
-                )
-
-            return [plane_job(p) for p in planes]
-
-        th, tw = bf._optimal_tile_size(series, resolution)
-        if th <= 0 or tw <= 0 or tw >= meta.shape.x:
-            return None
-        th *= max(1, PARALLEL_TILE_TARGET // th)
-        tw *= max(1, PARALLEL_TILE_TARGET // tw)
-        regions = [
-            (max(y0, a), min(y1, a + th), max(x0, b), min(x1, b + tw))
-            for a in range(y0 - y0 % th, y1, th)
-            for b in range(x0 - x0 % tw, x1, tw)
-        ]
-        if len(regions) < 2:
+        regions = [(y0, y1, x0, x1)]
+        if len(planes) < n_readers:
+            th, tw = bf._optimal_tile_size(series, resolution)
+            max_chunks = -(-PARALLEL_CHUNKS_PER_READER * n_readers // len(planes))
+            regions = _split_region(y0, y1, x0, x1, th, tw, meta.shape.x, max_chunks)
+        if len(planes) * len(regions) < 2:
             return None
 
-        ((ti, t), (ci, c), (zi, z)) = planes[0]
-        rgb = (meta.shape.rgb,) if meta.shape.rgb > 1 else ()
-        full = np.empty((y1 - y0, x1 - x0, *rgb), dtype=meta.dtype)
-        remaining = [len(regions)]
-        lock = threading.Lock()
+        # Each reader holds one job's pixels in a Java array, so like a serial read
+        # (see `BioFile._calculate_tile_height`), use only as many readers as fit
+        # in the heap. Larger jobs are read in tiles already sized for that.
+        pixels = max((b - a) * (d - c) for a, b, c, d in regions)
+        job_bytes = pixels * meta.dtype.itemsize * meta.shape.rgb
+        if job_bytes <= MAX_JAVA_ARRAY_SIZE:
+            n_readers = min(n_readers, _java_heap_budget() // job_bytes)
+            if n_readers < 2:
+                return None
 
-        def region_job(a: int, b: int, c0: int, d: int) -> Callable[[], None]:
-            def job() -> None:
-                full[a - y0 : b - y0, c0 - x0 : d - x0] = read(
-                    t, c, z, slice(a, b), slice(c0, d)
-                )
-                with lock:
-                    remaining[0] -= 1
-                    done = remaining[0] == 0
-                if done:  # last region: post-process the whole plane once
-                    write_plane(ti, ci, zi, post(full))
+        # a view of `output` with its squeezed T, C, Z, Y, X back as length-1 axes
+        out = output[tuple(np.newaxis if sq else slice(None) for sq in squeezed[:5])]
 
-            return job
+        def job(
+            p: tuple[tuple[int, int], ...], a: int, b: int, c0: int, d: int
+        ) -> Callable[[], None]:
+            (ti, t), (ci, c), (zi, z) = p
 
-        return [region_job(*r) for r in regions]
+            def read() -> None:
+                with bf._lease() as reader:
+                    reader.setSeries(series)
+                    reader.setResolution(resolution)
+                    plane = bf._read_plane(
+                        reader, meta, t, c, z, slice(a, b), slice(c0, d)
+                    )
+                if s_index is not None:
+                    plane = plane[..., s_index]
+                out[ti, ci, zi, a - y0 : b - y0, c0 - x0 : d - x0] = plane
+
+            return read
+
+        return [job(p, *r) for p in planes for r in regions], n_readers
 
 
 class _DaskSource:
@@ -798,6 +799,42 @@ def _make_plane_writer(
             return lambda t, c, z, plane: output.__setitem__((z,), plane)
         case (True, True, True):
             return lambda t, c, z, plane: output.__setitem__(Ellipsis, plane)
+
+
+def _split_region(
+    y0: int,
+    y1: int,
+    x0: int,
+    x1: int,
+    tile_h: int,
+    tile_w: int,
+    size_x: int,
+    max_chunks: int,
+) -> list[tuple[int, int, int, int]]:
+    """Split a region into `(y0, y1, x0, x1)` chunks on the native tile grid.
+
+    Only images tiled in X are split. Chunks start at `PARALLEL_TILE_TARGET`
+    (in whole tiles) and double in height or width until there are at most
+    `max_chunks`. Adapted from @psobolewskiPhD's parallel-region-reads branch.
+    """
+    if tile_h <= 0 or not 0 < tile_w < size_x:
+        return [(y0, y1, x0, x1)]
+    ch = tile_h * max(1, PARALLEL_TILE_TARGET // tile_h)
+    cw = tile_w * max(1, PARALLEL_TILE_TARGET // tile_w)
+    while True:
+        rows = (y1 - 1) // ch - y0 // ch + 1
+        cols = (x1 - 1) // cw - x0 // cw + 1
+        if rows * cols <= max(1, max_chunks):
+            break
+        if rows >= cols:
+            ch *= 2
+        else:
+            cw *= 2
+    return [
+        (max(y, y0), min(y + ch, y1), max(x, x0), min(x + cw, x1))
+        for y in range(y0 - y0 % ch, y1, ch)
+        for x in range(x0 - x0 % cw, x1, cw)
+    ]
 
 
 def _compose_index(
