@@ -21,7 +21,7 @@ import pytest
 
 from bffile import BioFile, _biofile, _lazy_array, _reader_pool
 from bffile._lazy_array import _split_region
-from bffile._reader_pool import run_parallel
+from bffile._reader_pool import ReaderPool, run_parallel
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -243,6 +243,66 @@ def test_unreferenced_biofile_closes_all_readers(data_dir: Path) -> None:
     assert make() > 1
     gc.collect()
     assert _num_fds() <= fd0
+
+
+class _FakeReader:
+    """Stands in for a Java reader in pool-level tests."""
+
+    def __init__(self, interrupt_reopen: bool = False) -> None:
+        self.interrupt_reopen = interrupt_reopen
+
+    def getCoreMetadataList(self) -> list:
+        return []
+
+    def close(self, file_only: bool = False) -> None:
+        pass
+
+    def reopenFile(self) -> None:
+        if self.interrupt_reopen:
+            raise KeyboardInterrupt
+
+
+def _in_thread(fn: Callable[[], Any], timeout: float = 10) -> BaseException | None:
+    """Run `fn` in a thread; return its exception, or raise if it doesn't finish."""
+    errors: list[BaseException] = []
+
+    def run() -> None:
+        try:
+            fn()
+        except BaseException as e:
+            errors.append(e)
+
+    t = threading.Thread(target=run, daemon=True)
+    t.start()
+    t.join(timeout)
+    assert not t.is_alive(), "timed out"
+    return errors[0] if errors else None
+
+
+def test_interrupted_reader_open_does_not_block_close() -> None:
+    # e.g. Ctrl-C while an extra reader opens: closing afterwards must not hang
+    def interrupted() -> Any:
+        raise KeyboardInterrupt
+
+    pool = ReaderPool(_FakeReader(), interrupted, max_readers=2)  # type: ignore
+    with pool.lease():  # the main reader is busy, so the next lease creates one
+        error = _in_thread(lambda: pool.release(pool.acquire()))
+    assert isinstance(error, KeyboardInterrupt)
+    assert _in_thread(pool.destroy) is None
+
+
+def test_interrupted_reader_reopen_does_not_block_close() -> None:
+    extra = _FakeReader(interrupt_reopen=True)
+    pool = ReaderPool(_FakeReader(), lambda: extra, max_readers=2)  # type: ignore
+    with pool.lease():
+        assert _in_thread(lambda: pool.release(pool.acquire())) is None
+    assert extra in pool.all
+    pool.suspend()
+    pool.reopen()  # reopens the main reader; extra readers reopen on next lease
+    with pytest.raises(KeyboardInterrupt):
+        with pool.lease():  # takes (and reopens) the extra reader first
+            pass
+    assert _in_thread(pool.destroy) is None
 
 
 def test_failing_extra_reader_falls_back(

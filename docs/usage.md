@@ -479,6 +479,13 @@ reader, and concurrent reads take turns.
     readers, and `open()` reopens them cheaply.  For formats that can't reopen
     (e.g. SVS), `close()` destroys them and they are rebuilt when next needed.
 
+!!! warning "Don't close while another thread is reading"
+    With `max_readers` > 1, `close()` and `destroy()` wait for the planes or
+    regions being read at that moment, not for the whole read.  A read split
+    across readers in another thread can then raise partway (e.g. a
+    `NullPointerException`, depending on the format).  With the default
+    `max_readers=1`, they wait for the whole read.
+
 !!! tip "JPype version"
     Parallel reads scale better with JPype 1.8.1 or newer (about 6x at 8
     readers, versus about 4x with JPype 1.6), because it throttles the

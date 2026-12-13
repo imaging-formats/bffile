@@ -57,8 +57,13 @@ class ReaderPool:
 
     The pool also owns suspending (`suspend`) and reopening (`reopen`) the
     readers, so these never overlap a lease. While suspended, every lease gets
-    the main reader (Bio-Formats can still read through it), and extra readers
-    stay closed until the next `reopen`.
+    the main reader, and extra readers stay closed until the next `reopen`.
+
+    A read split across readers (`run_parallel`) takes one lease per job, so a
+    suspend or destroy can land between its jobs. The rest of that read then
+    gets the suspended main reader, which some formats can still read through
+    and others raise on, or raises after a destroy. Callers must not close a
+    file that another thread is still reading.
     """
 
     def __init__(
@@ -209,14 +214,7 @@ class ReaderPool:
             if core_signature(reader) != self._sig:
                 raise RuntimeError("its core metadata differs from the main reader")
         except Exception as e:
-            if reader is not None:
-                with suppress(Exception):
-                    reader.close()
-            with self._cond:
-                self._creating -= 1
-                warn, self._grow = self._grow, False  # warn only on the first failure
-                self._cond.notify_all()
-            if warn:
+            if self._undo_create(reader, failed=True):
                 warnings.warn(
                     f"bffile: could not create an extra reader ({e}); "
                     f"continuing with {len(self.all)} reader(s).",
@@ -224,24 +222,47 @@ class ReaderPool:
                     stacklevel=5,
                 )
             return None
+        except BaseException:  # e.g. Ctrl-C isn't a failure: keep growing
+            self._undo_create(reader, failed=False)
+            raise
         with self._cond:
             self._creating -= 1
             self.all.append(reader)
             self._out += 1
         return reader
 
+    def _undo_create(self, reader: IFormatReader | None, failed: bool) -> bool:
+        """Free a slot reserved by `_take`; True on the first failure (to warn)."""
+        if reader is not None:
+            with suppress(Exception):
+                reader.close()
+        with self._cond:
+            self._creating -= 1
+            first = failed and self._grow
+            if failed:
+                self._grow = False
+            self._cond.notify_all()
+        return first
+
     def _reopen_extra(self, reader: IFormatReader) -> IFormatReader | None:
         try:
             reader.reopenFile()
         except Exception:
-            with self._cond:
-                self._out -= 1
-                self._discard(reader)
-                self._cond.notify_all()
-            return None
+            self._drop_leased(reader)
+            return None  # fall back to another reader
+        except BaseException:  # e.g. Ctrl-C: undo, then re-raise
+            self._drop_leased(reader)
+            raise
         with self._cond:
             self._suspended = [r for r in self._suspended if r is not reader]
         return reader
+
+    def _drop_leased(self, reader: IFormatReader) -> None:
+        """Forget a leased extra reader that couldn't be reopened."""
+        with self._cond:
+            self._out -= 1
+            self._discard(reader)
+            self._cond.notify_all()
 
     def _discard(self, reader: IFormatReader) -> None:
         """Close an idle or leased extra reader and forget it (caller holds _cond)."""
