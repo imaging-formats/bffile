@@ -453,20 +453,26 @@ def test_parallel_reads_fit_in_java_heap(
 
 
 def test_extra_readers_do_not_repeat_warnings(data_dir: Path) -> None:
+    path = data_dir / "s_1_t_4_c_2_z_1.lif"  # 8 planes: split across readers
+    # the first open in a process can log one-time warnings (e.g. Bio-Formats 6)
+    with BioFile(path):
+        pass
     records: list[logging.LogRecord] = []
     handler = logging.Handler()
     handler.emit = records.append  # type: ignore[method-assign]
     logger = logging.getLogger("bffile")
     logger.addHandler(handler)
-    counts = []
+    counts, readers = [], []
     try:
         for n in (1, 4):
             records.clear()
-            with BioFile(data_dir / "XYS.lif", max_readers=n) as bf:
+            with BioFile(path, max_readers=n) as bf:
                 np.asarray(bf.as_array())
+                readers.append(len(bf._pool.all))  # type: ignore[union-attr]
             counts.append(sum(r.levelno >= logging.WARNING for r in records))
     finally:
         logger.removeHandler(handler)
+    assert readers[1] > 1  # extra readers were created
     assert counts[0] > 0  # the file does log warnings on open
     assert counts[0] == counts[1]
 
