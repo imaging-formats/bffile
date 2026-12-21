@@ -49,6 +49,29 @@ def _count_calls(bf: BioFile) -> list[int]:
     return calls
 
 
+def _force_overlap(bf: BioFile) -> None:
+    """Make the first two `bf._read_plane` calls wait for each other.
+
+    Both run inside a lease, so the pool must hand out a second reader.  Without
+    this, small reads can all finish on the main reader before another thread
+    finds it busy.
+    """
+    barrier = threading.Barrier(2, timeout=30)
+    calls = [0]
+    lock = threading.Lock()
+    orig = bf._read_plane
+
+    def spy(*args: Any) -> np.ndarray:
+        with lock:
+            calls[0] += 1
+            wait = calls[0] <= 2
+        if wait:
+            barrier.wait()
+        return orig(*args)
+
+    bf._read_plane = spy  # type: ignore[method-assign]
+
+
 def _region_jobs(bf: BioFile, rng: random.Random) -> list[tuple]:
     """Up to 4 planes and 2 sub-regions per series/resolution."""
     jobs = []
@@ -121,6 +144,7 @@ def test_parallel_reads_with_options(data_dir: Path) -> None:
     with BioFile(path, options=opts, max_readers=1) as serial:
         expected = [np.asarray(serial.as_array(s)) for s in range(len(serial))]
     with BioFile(path, max_readers=4, options=opts) as bf:
+        _force_overlap(bf)
         with ThreadPoolExecutor(4) as ex:
             got = list(ex.map(lambda s: np.asarray(bf.as_array(s)), range(len(bf))))
         assert len(bf._pool.all) > 1  # type: ignore[union-attr]
@@ -355,6 +379,7 @@ def test_memoized_extra_readers(
     before = memo_files()
     assert before
     with BioFile(path, memoize=1, max_readers=4) as bf:
+        _force_overlap(bf)
         with ThreadPoolExecutor(4) as ex:
             list(ex.map(lambda s: np.asarray(bf.as_array(s)), [0, 1, 2, 0, 1, 2]))
         extras = bf._pool.all[1:]  # type: ignore[union-attr]
@@ -381,6 +406,7 @@ def test_zarr_parallel_reads(data_dir: Path, monkeypatch: pytest.MonkeyPatch) ->
     monkeypatch.setattr(BFArrayStore, "_read_chunk", spy)
     with BioFile(data_dir / "CMU-1.svs", max_readers=4) as bf:
         expected = np.asarray(bf.as_array(0, 1)[0, 0, 0, :2048, :2048])
+        _force_overlap(bf)
         store = bf.to_zarr_store(0, 1, tile_size=(512, 512))
         got = zarr.open_array(store, mode="r")[0, 0, 0, :2048, :2048]
         np.testing.assert_array_equal(got, expected)
@@ -467,6 +493,8 @@ def test_extra_readers_do_not_repeat_warnings(data_dir: Path) -> None:
         for n in (1, 4):
             records.clear()
             with BioFile(path, max_readers=n) as bf:
+                if n > 1:
+                    _force_overlap(bf)
                 np.asarray(bf.as_array())
                 readers.append(len(bf._pool.all))  # type: ignore[union-attr]
             counts.append(sum(r.levelno >= logging.WARNING for r in records))
