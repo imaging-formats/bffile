@@ -120,6 +120,22 @@ def pytest_addoption(parser: pytest.Parser) -> None:
 
 
 @pytest.fixture(autouse=True, scope="session")
+def default_max_readers() -> Iterator[None]:
+    """Set `BFFILE_TEST_MAX_READERS=N` to run every test with `max_readers=N`."""
+    if not (n := os.getenv("BFFILE_TEST_MAX_READERS")):
+        yield
+        return
+    orig_init = _biofile.BioFile.__init__
+
+    def __init__(self, *args, max_readers: int = int(n), **kwargs):  # type: ignore
+        orig_init(self, *args, max_readers=max_readers, **kwargs)
+
+    _biofile.BioFile.__init__ = __init__  # type: ignore[method-assign]
+    yield
+    _biofile.BioFile.__init__ = orig_init  # type: ignore[method-assign]
+
+
+@pytest.fixture(autouse=True, scope="session")
 def memo_dir(request: pytest.FixtureRequest) -> Iterator[Path | None]:
     """Ensure we test on a clean cache, and don't pollute the user's cache."""
     tmp_path = Path(tempfile.mkdtemp())
