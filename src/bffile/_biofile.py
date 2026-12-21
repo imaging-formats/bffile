@@ -148,6 +148,11 @@ class BioFile(Sequence[Series]):
     `destroy()` releases all of these, making the Java objects eligible for
     JVM garbage collection. The `BioFile` reverts to its initial state.
 
+    Note: Don't close/destroy while another thread is reading, because
+    with `max_readers` > 1, `close()` and `destroy()` only wait for the planes or
+    regions being read at that moment, not for the whole read.  A read split
+    across readers in another thread can then raise.
+
     Parameters
     ----------
     path : str or Path
