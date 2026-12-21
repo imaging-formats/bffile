@@ -132,14 +132,16 @@ class BioFile(Sequence[Series]):
              │    └── destroy() ─────┘ └──── open() ─────────┘
              └─────── destroy() ─────────────────────────────┘
 
-    - `open()` first call: full initialization via `Java:setId()` (slow).
-    - `close()`: releases file handles but preserves all parsed metadata
-      and reader state in memory (`Java:close(fileOnly=true)`).
-    - `open()` after `close()`: fast: simply reacquires the file handle — no re-parsing.
-    - `destroy()` / `__exit__()`: full teardown — releases the Java
-      reader and all cached state, returning to `UNINITIALIZED`.  `open()`
-      can be called again but will require full re-initialization.
-    - `__del__` GC finalizer: equivalent to `destroy()`.
+    - `open()` first call: full initialization of main reader via `Java:setId()` (slow).
+      If `max_readers` > 1, then extra readers are created as needed.
+    - `close()`: waits for reads in progress, then releases file handles but preserves
+      all parsed metadata and reader state in memory (`Java:close(fileOnly=true)`).
+    - `open()` after `close()`: fast: simply reacquires the main reader's file handle
+      without re-parsing. If `max_readers` > 1, extra readers are used as needed.
+    - `destroy()` / `__exit__()`: waits for reads in progress, then full teardown:
+      releasing all Java readers and all cached state, returning to `UNINITIALIZED`.
+      `open()` can be called again but will require full re-initialization.
+    - GC finalizer: equivalent to `destroy()`. Closes all readers.
 
     `SUSPENDED` preserves the Java reader's parsed state (format-specific
     headers, CoreMetadata, OME-XML DOM, metadata hashtable) in JVM heap,
