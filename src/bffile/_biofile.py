@@ -1365,7 +1365,8 @@ class BioFile(Sequence[Series]):
         # Allocate buffer with fallback for OOM
         # Key lesson: Heap size often limits us before theoretical 2GB limit
         tile_buffer = None
-        min_tile_height = max(1, height // 100)
+        # never above tile_height, so the first allocation is always tried
+        min_tile_height = min(max(1, height // 100), tile_height)
         OutOfMemoryError = jimport("java.lang.OutOfMemoryError")
         while tile_buffer is None and tile_height >= min_tile_height:
             try:

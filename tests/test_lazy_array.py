@@ -280,6 +280,23 @@ def test_tiled_vs_direct_read_consistency(
         np.testing.assert_array_equal(direct, tiled)
 
 
+def test_tiled_read_with_tiny_heap(
+    data_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A heap budget below `height // 100` rows still reads, in smaller tiles."""
+    import bffile._biofile as _biofile
+
+    with BioFile(data_dir / "s_3_t_1_c_3_z_5.ome.tiff") as bf:  # 325 rows
+        reader = bf._ensure_java_reader()
+        meta = bf.core_metadata(0, 0)
+        height, width = meta.shape.y, meta.shape.x
+        direct = bf._read_plane_direct(reader, meta, 0, 0, 0, 0, 0, height, width)
+        row_bytes = width * meta.dtype.itemsize
+        monkeypatch.setattr(_biofile, "_java_heap_budget", lambda: row_bytes)
+        tiled = bf._read_plane_tiled(reader, meta, 0, 0, 0, 0, 0, height, width)
+        np.testing.assert_array_equal(direct, tiled)
+
+
 def test_tiled_read_subregion(simple_file: Path) -> None:
     """Test that tiled reads work correctly for subregions."""
     with BioFile(simple_file) as bf:
