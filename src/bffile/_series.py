@@ -44,13 +44,15 @@ class Series:
     @property
     def name(self) -> str:
         """Image name for this series from the OME metadata store."""
-        reader = self._biofile._ensure_java_reader()
-        try:
-            store = cast("loci.formats.ome.OMEPyramidStore", reader.getMetadataStore())
-            if name := store.getImageName(self._index):
-                return str(name)
-        except Exception:
-            pass
+        with self._biofile._lease(main=True) as reader:
+            try:
+                store = cast(
+                    "loci.formats.ome.OMEPyramidStore", reader.getMetadataStore()
+                )
+                if name := store.getImageName(self._index):
+                    return str(name)
+            except Exception:
+                pass
         return f"Series {self._index}"
 
     @property
@@ -103,7 +105,7 @@ class Series:
         resolution: int = 0,
         *,
         chunks: str | tuple = "auto",
-        tile_size: tuple[int, int] | str | None = None,
+        tile_size: tuple[int, int] | Literal["auto"] | None = None,
     ) -> dask.array.Array:
         """Create a dask array for this series.
 
@@ -115,6 +117,8 @@ class Series:
             Chunk specification, by default "auto".
         tile_size : tuple[int, int] or "auto", optional
             Tile-based chunking for Y,X dimensions.
+            If "auto", tiles follow the reader's optimal tile size,
+            grouped up to 512 pixels a side.
         """
         lazy = self.as_array(resolution=resolution)
         return lazy.to_dask(chunks=chunks, tile_size=tile_size)
@@ -234,6 +238,6 @@ class Series:
             If True, only return files that do not contain pixel data (e.g., metadata,
             companion files, etc...), by default `False`.
         """
-        reader = self._biofile._ensure_java_reader()
-        reader.setSeries(self._index)
-        return [str(f) for f in reader.getSeriesUsedFiles(metadata_only) or ()]
+        with self._biofile._lease(main=True) as reader:
+            reader.setSeries(self._index)
+            return [str(f) for f in reader.getSeriesUsedFiles(metadata_only) or ()]

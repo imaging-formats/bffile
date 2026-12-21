@@ -428,6 +428,10 @@ with BioFile("image.nd2") as bf:
     darr = bf.to_dask(tile_size="auto")           # query Bio-Formats for optimal size
 ```
 
+With `tile_size="auto"`, chunks follow the reader's optimal tile size and native tile
+boundaries (as reported by Bio-Formats), but with additional grouping of small tiles 
+up to 512 pixels a side.
+
 !!! note "Dask is optional"
     Dask is not installed by default. Install it with:
 
@@ -438,6 +442,55 @@ with BioFile("image.nd2") as bf:
     # install the extra:
     pip install bffile[dask]
     ```
+
+## Parallel reads
+
+Each Bio-Formats reader decodes on a single CPU core, and by default a
+`BioFile` has one reader.  Pass `max_readers` to let a `BioFile` read with
+several Java readers at once:
+
+```python
+with BioFile("image.nd2", max_readers=4) as bf:
+    data = np.asarray(bf.as_array())  # planes are read in parallel
+```
+
+Extra readers are created only when a read finds every existing reader busy
+(several threads reading at once, or one large read split across readers), up
+to `max_readers`.  They are shared by everything that reads from the `BioFile`:
+
+- **`LazyBioArray`**: a read of several planes is split by plane.  When there
+  are fewer planes than readers, planes are also split into tile-aligned
+  regions, but only for formats with real tiles narrower than the image (e.g.
+  whole-slide images like SVS).  Other formats decode the whole plane for any
+  region, so they are not split.  A read uses fewer readers if their planes
+  wouldn't fit in the Java heap at once.
+- **dask**: chunks are read in parallel by dask's threaded scheduler.
+- **zarr stores**: concurrent chunk requests are read in parallel.
+- **threads**: `read_plane()` and every other method can be called from
+  several threads on one `BioFile`.
+
+Values of 4-8 work well: reading a large region of a whole-slide image was
+about 5x faster with 8 readers.  The default, `max_readers=1`, keeps a single
+reader, and concurrent reads take turns.
+
+!!! note "Costs"
+    Each extra reader holds an open file handle and some memory (usually under
+    10 MB).  Keep the file open while reading: `close()` suspends the extra
+    readers, and `open()` reopens them cheaply.  For formats that can't reopen
+    (e.g. SVS), `close()` destroys them and they are rebuilt when next needed.
+
+!!! warning "Don't close while another thread is reading"
+    With `max_readers` > 1, `close()` and `destroy()` wait for the planes or
+    regions being read at that moment, not for the whole read.  A read split
+    across readers in another thread can then raise partway (e.g. a
+    `NullPointerException`, depending on the format).  With the default
+    `max_readers=1`, they wait for the whole read.
+
+!!! tip "JPype version"
+    Parallel reads scale better with JPype 1.8.1 or newer (about 6x at 8
+    readers, versus about 4x with JPype 1.6), because it throttles the
+    Python garbage collections that Java's garbage collector triggers, which
+    stall every reading thread.
 
 ## Metadata
 
