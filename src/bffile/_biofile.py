@@ -124,7 +124,8 @@ class BioFile(Sequence[Series]):
 
     Lifecycle
     ---------
-    BioFile manages the underlying Java reader through three states:
+    BioFile manages the underlying Java readers (main reader, plus extra
+    readers if `max_readers` > 1) through three states:
 
         UNINITIALIZED ── open() ──> OPEN ── close() ──> SUSPENDED
              ↑    ↑                  │ ↑                     │
