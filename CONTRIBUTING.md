@@ -63,8 +63,8 @@ the following happens:
    <https://github.com/scijava/scyjava?tab=readme-ov-file#bootstrap-a-java-installation>
 
 3. **Dependency Resolution**: Next, `jgo.resolve_dependencies()` takes Maven
-   coordinates (e.g., `ome:formats-gpl:RELEASE`) that have been specified using
-   `scyjava.config.endpoints`, generates a temporary POM file, runs `mvn
+   coordinates (e.g., `org.openmicroscopy:formats-gpl:RELEASE`) that have been
+   specified using `scyjava.config.endpoints`, generates a temporary POM file, runs `mvn
    dependency:resolve` to download all JARs to `~/.m2/repository`, then links
    them into a jgo cache directory (`~/.jgo`) based on a hash of the
    coordinates.

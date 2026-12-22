@@ -61,7 +61,15 @@ print(data.shape, data.dtype)  # (T, C, Z, Y, X) array
 
 Bio-Formats is downloaded at runtime (via [jgo](https://pypi.org/project/jgo/)).
 
-By default, it will download the latest `ome:formats-gpl:RELEASE` maven artifact.
+By default, it will download the latest
+`org.openmicroscopy:formats-gpl:RELEASE` maven artifact.
+
+> [!IMPORTANT]
+> Bio-Formats 9.0 moved from the `ome` maven group to `org.openmicroscopy`.
+> When setting `BIOFORMATS_VERSION` (see below), a simple version string works for any
+> release version, but a full coordinate must use the right group:
+> `org.openmicroscopy` for 9.0 and later, `ome` for earlier versions.
+
 You can specify a different version by setting the `BIOFORMATS_VERSION` environment variable:
 
 This variable accepts either a simple version string (e.g. `6.0.1`) or a full maven coordinate
@@ -74,6 +82,9 @@ export BIOFORMATS_VERSION="6.0.1"
 # Use BSD-licensed Bio-Formats 7.3.1
 export BIOFORMATS_VERSION="ome:formats-bsd:7.3.1"
 ```
+
+A value in neither format (e.g. `latest` or `9.0.0-rc5`) is ignored with a warning, and
+the default is used instead.
 
 To see the currently installed version of Bio-Formats, you can check the
 `BioFile.bioformats_version` static method:
@@ -143,22 +154,25 @@ Licensing is a bit complicated for this project, so please read carefully.
 When you run bffile for the first time, it will automatically download a number
 of Java jars (via [`jgo`](https://pypi.org/project/jgo/)), each of which has its
 own license.  By default, bffile downloads the
-[`ome:formats-gpl:RELEASE`](https://mvnrepository.com/artifact/ome/formats-gpl)
+[`org.openmicroscopy:formats-gpl:RELEASE`](https://mvnrepository.com/artifact/org.openmicroscopy/formats-gpl)
 maven artifact.
 
-- `ome:formats-gpl` is licensed under the [GPLv2+
+- `org.openmicroscopy:formats-gpl` is licensed under the [GPLv2+
   License](./LICENSE/LICENSE_FORMATS_GPL)
 
 If you would like to use bffile without any GPL-licensed jars, you can instead
 opt into using
-[`ome:formats-bsd`](https://mvnrepository.com/artifact/ome/formats-bsd) by
+[`org.openmicroscopy:formats-bsd`](https://mvnrepository.com/artifact/org.openmicroscopy/formats-bsd) by
 setting the `BIOFORMATS_VERSION` environment variable:
 
 ```
-BIOFORMATS_VERSION="ome:formats-bsd"
+BIOFORMATS_VERSION="org.openmicroscopy:formats-bsd"
 ```
 
-- `ome:formats-bsd` is licensed under the [BSD-2-Clause
+If you already use `BIOFORMATS_VERSION="ome:formats-bsd"`, change it to the value
+above: without a version, the old `ome` group stays at 9.0.0-rc2.
+
+- `org.openmicroscopy:formats-bsd` is licensed under the [BSD-2-Clause
   License](./LICENSE/LICENSE_FORMATS_BSD)
 
 If you need a package that defaults to BSD-licensed jars (and ships as
