@@ -3,7 +3,7 @@
 
 # build java stubs into ./typings
 build-stubs:
-    uv run scripts/stubgen.py 'ome:formats-gpl:RELEASE' --prefix loci --prefix ome --prefix java
+    uv run scripts/stubgen.py 'org.openmicroscopy:formats-gpl:RELEASE' --prefix loci --prefix ome --prefix java
 
 # run tests quickly with coverage
 test *ARGS:

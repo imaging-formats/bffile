@@ -997,7 +997,9 @@ class BioFile(Sequence[Series]):
 
         This was either provided via the `BIOFORMATS_VERSION` environment variable, or
         is the default value, in format "groupId:artifactId:version",
-        See <https://mvnrepository.com/artifact/ome> for available versions.
+        See <https://mvnrepository.com/artifact/org.openmicroscopy/formats-gpl> for
+        available versions (<https://mvnrepository.com/artifact/ome/formats-gpl> for
+        versions before 9.0).
         """
         from ._java_stuff import MAVEN_COORDINATE
 

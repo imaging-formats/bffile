@@ -558,8 +558,8 @@ for reader in BioFile.list_available_readers():
 
 | <div style="width: 130px;">Variable</div> | Description | <div style="width: 170px;">Default</div> |
 | -------- | ----------- | ------- |
-| `BIOFORMATS_VERSION` | Bio-Formats version or full Maven coordinate (e.g. `"7.0.0"` or `"ome:formats-gpl:7.0.0"`) | `"ome:formats-gpl:RELEASE"` |
+| `BIOFORMATS_VERSION` | Bio-Formats version or full Maven coordinate (e.g. `"7.0.0"` or `"ome:formats-gpl:7.0.0"`). The Maven group is `org.openmicroscopy` from 9.0 on, and `ome` before that. | `"org.openmicroscopy:formats-gpl:RELEASE"` |
 | `BIOFORMATS_MEMO_DIR` | Directory for `.bfmemo` cache files | same as file |
-| `BFF_JAVA_VERSION` | Java version to use (e.g. `11`, `17`, `21`) | `11` |
+| `BFF_JAVA_VERSION` | Java version to use (e.g. `11`, `17`, `21`) | `21` |
 | `BFF_JAVA_VENDOR` | Java vendor (e.g. `zulu-jre`, `temurin`, `adoptium`) | `zulu-jre` |
 | `BFF_JAVA_FETCH` | Java fetch behavior: `always`, `never`, or `auto` (See [scyjava docs](https://github.com/scijava/scyjava?tab=readme-ov-file#bootstrap-a-java-installation)). | `always` |
