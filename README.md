@@ -100,7 +100,8 @@ and to see the full maven coordinate that was used:
 ```python
 from bffile import BioFile
 
-print(BioFile.bioformats_maven_coordinate())  # e.g. "ome:formats-gpl:8.1.1"
+# e.g. "org.openmicroscopy:formats-gpl:RELEASE"
+print(BioFile.bioformats_maven_coordinate())
 ```
 
 > [!NOTE]
