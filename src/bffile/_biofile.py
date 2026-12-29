@@ -100,9 +100,9 @@ _BROKEN_REOPEN_READERS: dict[str, tuple[int, ...] | None] = {
     "BioRadSCNReader": None,  # clears pixelsOffset unconditionally
     "DicomReader": None,  # leaves currentTileStream open
     "ImarisHDFReader": None,  # leaves HDF5 handle open
-    "KLBReader": None,  # fails to reopen
+    "KLBReader": (9, 0, 0),  # fixed in ome/bioformats#4496
     "SlideBook7Reader": None,  # destroys mDataLoader unconditionally
-    "SVSReader": None,  # fails to reopen
+    "SVSReader": (9, 0, 0),  # fixed in ome/bioformats#4412
     "TiffDelegateReader": None,  # fails to reopen
 }
 

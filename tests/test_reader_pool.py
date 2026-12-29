@@ -211,7 +211,7 @@ def test_overlapping_ensure_open(data_dir: Path) -> None:
 
 @SKIP_FD
 @pytest.mark.parametrize(
-    "name", ["s_3_t_1_c_3_z_5.ome.tiff", "CMU-1-Small-Region.svs"]
+    "name", ["s_3_t_1_c_3_z_5.ome.tiff", "DICOM_samples_MR-MONO2-8-16x-heart.dcm"]
 )  # suspend path, and full-close (rebuild) path
 def test_close_open_while_reading(data_dir: Path, name: str) -> None:
     path = data_dir / name

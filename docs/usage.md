@@ -477,7 +477,7 @@ reader, and concurrent reads take turns.
     Each extra reader holds an open file handle and some memory (usually under
     10 MB).  Keep the file open while reading: `close()` suspends the extra
     readers, and `open()` reopens them cheaply.  For formats that can't reopen
-    (e.g. SVS), `close()` destroys them and they are rebuilt when next needed.
+    (e.g. DICOM), `close()` destroys them and they are rebuilt when next needed.
 
 !!! warning "Don't close while another thread is reading"
     With `max_readers` > 1, `close()` and `destroy()` wait for the planes or
