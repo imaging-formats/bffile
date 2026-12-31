@@ -10,6 +10,7 @@ import psutil
 import pytest
 
 from bffile import BioFile, imread
+from bffile._java_stuff import _parse_bioformats_version
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -169,7 +170,26 @@ def test_bioformats_maven_coordinate() -> None:
     coord = BioFile.bioformats_maven_coordinate()
     assert isinstance(coord, str)
     assert ":" in coord
-    assert "ome" in coord or "bio-formats" in coord
+    assert coord.split(":")[0] in ("ome", "org.openmicroscopy")
+
+
+@pytest.mark.parametrize(
+    "value, expected",
+    [
+        ("6.0.1", "ome:formats-gpl:6.0.1"),
+        ("8.5.0", "ome:formats-gpl:8.5.0"),
+        ("9.0.0", "org.openmicroscopy:formats-gpl:9.0.0"),
+        ("10.1.0", "org.openmicroscopy:formats-gpl:10.1.0"),
+        # full coordinates are used as given
+        ("ome:formats-bsd:7.3.1", "ome:formats-bsd:7.3.1"),
+        ("org.openmicroscopy:formats-bsd", "org.openmicroscopy:formats-bsd"),
+        # neither a version number nor a coordinate
+        ("latest", None),
+        ("a:b:c:d:e:f", None),
+    ],
+)
+def test_parse_bioformats_version(value: str, expected: str | None) -> None:
+    assert _parse_bioformats_version(value) == expected
 
 
 def test_read_plane_subregion(opened_biofile: BioFile) -> None:

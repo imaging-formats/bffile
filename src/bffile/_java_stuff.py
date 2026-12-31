@@ -17,7 +17,21 @@ from jpype.types import JString
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
-MAVEN_COORDINATE = "ome:formats-gpl:RELEASE"
+MAVEN_COORDINATE = "org.openmicroscopy:formats-gpl:RELEASE"
+
+
+def _parse_bioformats_version(value: str) -> str | None:
+    """Return the Maven coordinate for a `BIOFORMATS_VERSION` value.
+
+    Full coordinates are returned unchanged. Bare release versions get the group they
+    were published under: Bio-Formats moved from `ome` to `org.openmicroscopy` in 9.0.
+    Returns None if the value is neither.
+    """
+    if ":" not in value and all(x.isdigit() for x in value.split(".")):
+        group = "org.openmicroscopy" if int(value.split(".")[0]) >= 9 else "ome"
+        return f"{group}:formats-gpl:{value}"
+    return value if 2 <= len(value.split(":")) <= 5 else None
+
 
 # Configure Java constraints from environment variables
 # BFF_JAVA_VENDOR: Java vendor (e.g., "zulu-jre", "adoptium", "temurin")
@@ -42,17 +56,12 @@ if _kwargs:
 
 # Check if the BIOFORMATS_VERSION environment variable is set
 # and if so, use it as the Maven coordinate
-if coord := os.getenv("BIOFORMATS_VERSION", ""):
-    # allow a single version number to be passed
-    if ":" not in coord and all(x.isdigit() for x in coord.split(".")):
-        # if the coordinate is just a version number, use the default group and artifact
-        coord = f"ome:formats-gpl:{coord}"
-
-    # ensure the coordinate is valid
-    if 2 > len(coord.split(":")) > 5:
+if _bf_version := os.getenv("BIOFORMATS_VERSION", ""):
+    if (coord := _parse_bioformats_version(_bf_version)) is None:
         warnings.warn(
-            f"Invalid BIOFORMATS_VERSION env var: {coord!r}. "
-            "Must be a valid maven coordinate with 2-5 elements. "
+            f"Invalid BIOFORMATS_VERSION env var: {_bf_version!r}. "
+            "Must be a release version (e.g. 8.5.0) or a maven coordinate with "
+            "2-5 elements. "
             f"Using default {MAVEN_COORDINATE!r}",
             stacklevel=2,
         )
