@@ -13,18 +13,21 @@ import threading
 import time
 import weakref
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any
+from unittest.mock import Mock, patch
 
 import numpy as np
 import psutil
 import pytest
 
-from bffile import BioFile, _biofile, _lazy_array, _reader_pool
+from bffile import BioFile, _biofile, _lazy_array, _reader_factory, _reader_pool
 from bffile._lazy_array import _split_region
+from bffile._reader_factory import ExtraReaderFactory
 from bffile._reader_pool import ReaderPool, run_parallel
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterator
     from pathlib import Path
 
 SKIP_FD = pytest.mark.skipif(sys.platform == "win32", reason="counts POSIX fds")
@@ -335,7 +338,7 @@ def test_failing_extra_reader_falls_back(
     def boom(*_: Any) -> Any:
         raise OSError("simulated failure")
 
-    monkeypatch.setattr(_biofile, "_make_extra_reader", boom)
+    monkeypatch.setattr(ExtraReaderFactory, "_open", boom)
     path = data_dir / "s_3_t_1_c_3_z_5.ome.tiff"
     with BioFile(path, max_readers=1) as serial:
         expected = np.asarray(serial.as_array())
@@ -365,12 +368,13 @@ def test_pickle_keeps_max_readers(simple_file: Path) -> None:
         old.destroy()
 
 
+@pytest.mark.parametrize("original_meta", [False, True])
 def test_memoized_extra_readers(
-    data_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    data_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, original_meta: bool
 ) -> None:
     monkeypatch.setattr(_biofile, "BIOFORMATS_MEMO_DIR", tmp_path)
     path = data_dir / "s_3_t_1_c_3_z_5.ome.tiff"
-    with BioFile(path, memoize=1):  # writes the memo file
+    with BioFile(path, memoize=1, original_meta=original_meta):  # writes the memo file
         pass
 
     def memo_files() -> list[tuple[str, int]]:
@@ -378,14 +382,73 @@ def test_memoized_extra_readers(
 
     before = memo_files()
     assert before
-    with BioFile(path, memoize=1, max_readers=4) as bf:
+    with BioFile(path, memoize=1, original_meta=original_meta, max_readers=4) as bf:
         _force_overlap(bf)
         with ThreadPoolExecutor(4) as ex:
             list(ex.map(lambda s: np.asarray(bf.as_array(s)), [0, 1, 2, 0, 1, 2]))
-        extras = bf._pool.all[1:]  # type: ignore[union-attr]
-        assert extras
-        assert all(r.isLoadedFromMemo() for r in extras)  # type: ignore
+        assert len(bf._pool.all) > 1  # type: ignore[union-attr]
     assert memo_files() == before
+
+
+@contextmanager
+def _extra_readers(path: Path, **kwargs: Any) -> Iterator[list[Any]]:
+    """Create 3 extra readers of a file."""
+    with BioFile(path, max_readers=4, **kwargs) as bf:
+        readers = [bf._pool._factory() for _ in range(3)]  # type: ignore[union-attr]
+        yield readers
+        for reader in readers:
+            reader.close()
+
+
+@pytest.mark.parametrize("memoize", [0, 1])
+def test_extra_readers_are_copies(
+    data_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, memoize: int
+) -> None:
+    monkeypatch.setattr(_biofile, "BIOFORMATS_MEMO_DIR", tmp_path)
+    parse = Mock(side_effect=AssertionError("parsed the file again"))
+    with patch.object(ExtraReaderFactory, "_new_reader", parse):
+        with _extra_readers(
+            data_dir / "s_3_t_1_c_3_z_5.ome.tiff", memoize=memoize
+        ) as readers:
+            for reader in readers:
+                # the OME metadata isn't copied, as it can take a lot of memory
+                assert reader.getMetadataStore().getImageCount() == 0
+
+
+@pytest.mark.parametrize("step", ["_serialize", "_deserialize"])
+def test_extra_readers_that_cannot_be_copied(
+    data_dir: Path, caplog: pytest.LogCaptureFixture, step: str
+) -> None:
+    caplog.set_level(logging.INFO, "bffile")
+    fail = Mock(side_effect=OSError("simulated failure"))
+    with patch.object(_reader_factory, step, fail):
+        with _extra_readers(data_dir / "s_3_t_1_c_3_z_5.ome.tiff"):
+            fail.assert_called_once()  # not tried again
+    assert caplog.text.count("simulated failure") == 1
+
+
+def test_interrupted_copy_closes_the_reader(data_dir: Path) -> None:
+    reader = Mock()
+    reader.reopenFile.side_effect = KeyboardInterrupt
+    with patch.object(_reader_factory, "_deserialize", return_value=reader):
+        with pytest.raises(KeyboardInterrupt):
+            with _extra_readers(data_dir / "s_3_t_1_c_3_z_5.ome.tiff"):
+                pass
+    reader.close.assert_called_once()
+
+
+def test_interrupted_open_closes_the_file(data_dir: Path) -> None:
+    bf = BioFile(data_dir / "s_3_t_1_c_3_z_5.ome.tiff", max_readers=2)
+    with patch.object(
+        _reader_factory, "_serialize", side_effect=KeyboardInterrupt
+    ) as copy:
+        with pytest.raises(KeyboardInterrupt):
+            bf.open()
+    (main,) = copy.call_args.args
+    assert main.getCurrentFile() is None
+    assert bf.closed
+    with bf:  # can be opened again
+        assert bf._pool is not None
 
 
 def test_extra_readers_are_created_one_at_a_time() -> None:

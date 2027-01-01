@@ -479,6 +479,10 @@ reader, and concurrent reads take turns.
     readers, and `open()` reopens them cheaply.  For formats that can't reopen
     (e.g. DICOM), `close()` destroys them and they are rebuilt when next needed.
 
+    When possible, extra readers are copies of the first reader, so the file isn't
+    parsed again.  They are made from a snapshot that is kept in memory (usually
+    about 10 MB or less).
+
 !!! warning "Don't close while another thread is reading"
     With `max_readers` > 1, `close()` and `destroy()` wait for the planes or
     regions being read at that moment, not for the whole read.  A read split

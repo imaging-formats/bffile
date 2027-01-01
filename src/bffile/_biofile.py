@@ -7,7 +7,7 @@ import weakref
 from collections.abc import Mapping, Sequence
 from contextlib import AbstractContextManager, suppress
 from dataclasses import dataclass
-from functools import cache, partial
+from functools import cache
 from pathlib import Path
 from threading import RLock
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast, overload
@@ -20,8 +20,9 @@ from bffile._core_metadata import CoreMetadata
 from bffile._series import Series
 
 from . import _utils
-from ._java_stuff import jtype_to_python, quiet_java_log, sync_java_log_level
+from ._java_stuff import jtype_to_python, metadata_options, sync_java_log_level
 from ._jimports import jimport
+from ._reader_factory import ExtraReaderFactory
 from ._reader_pool import ReaderPool
 
 if TYPE_CHECKING:
@@ -376,17 +377,18 @@ class BioFile(Sequence[Series]):
                 self._suspended = False
 
             # Full initialization (first open, or after full close)
-            wrappers = []
+            r: Any = jimport("loci.formats.ImageReader")()
+            r.setFlattenedResolutions(False)
             if self._channel_filler is True:
-                wrappers.append("ChannelFiller")
+                r = jimport("loci.formats.ChannelFiller")(r)
             if self._memoize > 0:
-                wrappers.append("Memoizer")
-            r = _configure_reader(
-                jimport("loci.formats.ImageReader")(),
-                wrappers,
-                memoize=self._memoize,
-                options=self._options,
-            )
+                Memoizer = jimport("loci.formats.Memoizer")
+                if BIOFORMATS_MEMO_DIR is not None:
+                    r = Memoizer(r, self._memoize, BIOFORMATS_MEMO_DIR)
+                else:
+                    r = Memoizer(r, self._memoize)
+            if self._options:
+                r.setMetadataOptions(metadata_options(self._options))
             if self._meta:
                 r.setMetadataStore(self._create_ome_meta())
             if self._original_meta:
@@ -409,17 +411,21 @@ class BioFile(Sequence[Series]):
                 # (e.g. restored from pickle)
                 if self._core_meta_list is None:
                     self._core_meta_list = self._get_core_metadata(r)
-            except Exception:  # pragma: no cover
+
+                self._java_reader = r
+                factory = ExtraReaderFactory(
+                    r,
+                    self._path,
+                    options=self._options,
+                    can_copy=self._max_readers > 1 and not self._needs_full_close(),
+                )
+                self._pool = ReaderPool(r, factory, self._max_readers)
+            except BaseException:  # including Ctrl-C
+                self._java_reader = None
                 with suppress(Exception):
                     r.close()
                 raise
 
-            self._java_reader = r
-            self._pool = ReaderPool(
-                r,
-                partial(_make_extra_reader, r, self._path, self._options),
-                self._max_readers,
-            )
             # must not reference self.  `pool.all` always lists every live reader.
             self._finalizer = weakref.finalize(
                 self, _close_java_readers, self._pool.all
@@ -1447,71 +1453,10 @@ def _close_java_readers(java_readers: list[IFormatReader]) -> None:
             reader.close()
 
 
-def _configure_reader(
-    reader: ImageReader,
-    wrappers: Sequence[str],
-    *,
-    memoize: int,
-    options: Mapping[str, Any] | None,
-) -> Memoizer | ChannelFiller | ImageReader:
-    """Wrap a new ImageReader in `wrappers` (innermost first) and set its options."""
-    reader.setFlattenedResolutions(False)
-    r: Any = reader
-    for name in wrappers:
-        if name == "ChannelFiller":
-            r = jimport("loci.formats.ChannelFiller")(r)
-        elif name == "Memoizer":
-            Memoizer = jimport("loci.formats.Memoizer")
-            if BIOFORMATS_MEMO_DIR is not None:
-                r = Memoizer(r, memoize, BIOFORMATS_MEMO_DIR)
-            else:
-                r = Memoizer(r, memoize)
-        else:  # pragma: no cover
-            raise RuntimeError(f"Cannot copy reader wrapper {name!r}")
-    if options:
-        mo = jimport("loci.formats.in.DynamicMetadataOptions")()
-        for name, value in options.items():
-            mo.set(name, str(value))
-        r.setMetadataOptions(mo)
-    return r
-
-
 def _java_heap_budget() -> int:
     """Bytes that reads may hold in Java arrays: 80% of the free Java heap."""
     rt = jimport("java.lang.Runtime").getRuntime()
     return int((rt.maxMemory() - (rt.totalMemory() - rt.freeMemory())) * 0.8)
-
-
-def _make_extra_reader(
-    main: IFormatReader, path: str, options: Mapping[str, Any] | None
-) -> IFormatReader:
-    """Create a reader for `path` with the same format and wrappers as `main`.
-
-    Only the main reader's format class is tried, and no metadata store is
-    filled, which makes this much cheaper than opening the file from scratch.
-    """
-    ImageReader = jimport("loci.formats.ImageReader")
-    wrappers: list[str] = []
-    r: Any = main
-    while not isinstance(r, ImageReader):
-        wrappers.insert(0, str(r.getClass().getSimpleName()))
-        r = r.getReader()
-    classes = jimport("loci.formats.ClassList")(jimport("loci.formats.IFormatReader"))
-    classes.addClass(cast("Any", r.getReader()).getClass())
-    # a huge memo threshold: load an existing memo file, but never write one
-    new = _configure_reader(
-        ImageReader(classes), wrappers, memoize=2**63 - 1, options=options
-    )
-    new.setMetadataStore(jimport("loci.formats.meta.DummyMetadata")())
-    new.setOriginalMetadataPopulated(False)
-    try:
-        with quiet_java_log():  # it would repeat what the main reader logged
-            new.setId(path)
-    except Exception:
-        with suppress(Exception):
-            new.close()
-        raise
-    return new
 
 
 class _EnsureOpenContext(AbstractContextManager[BioFile]):

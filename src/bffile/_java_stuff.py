@@ -15,7 +15,7 @@ import scyjava.config
 from jpype.types import JString
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Iterator, Mapping
 
 MAVEN_COORDINATE = "org.openmicroscopy:formats-gpl:RELEASE"
 
@@ -192,6 +192,14 @@ def start_jvm() -> None:
     """Start the JVM if not already running."""
     scyjava.start_jvm()  # won't repeat if already running
     redirect_java_logging()
+
+
+def metadata_options(options: Mapping[str, Any]) -> Any:
+    """Convert reader options to Java."""
+    mo = scyjava.jimport("loci.formats.in.DynamicMetadataOptions")()
+    for name, value in options.items():
+        mo.set(name, str(value))
+    return mo
 
 
 def jtype_to_python(obj: Any) -> Any:
