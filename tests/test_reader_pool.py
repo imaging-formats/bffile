@@ -388,6 +388,27 @@ def test_memoized_extra_readers(
     assert memo_files() == before
 
 
+def test_extra_readers_are_created_one_at_a_time() -> None:
+    creating = threading.Lock()
+
+    def create() -> Any:
+        assert creating.acquire(blocking=False), "created two readers at once"
+        time.sleep(0.01)
+        creating.release()
+        return _FakeReader()
+
+    pool = ReaderPool(_FakeReader(), create, max_readers=4)  # type: ignore
+    barrier = threading.Barrier(4, timeout=30)
+
+    def hold(_: int) -> None:
+        with pool.lease():
+            barrier.wait()
+
+    with ThreadPoolExecutor(4) as ex:
+        list(ex.map(hold, range(4)))
+    assert len(pool.all) == 4
+
+
 def test_zarr_parallel_reads(data_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     zarr = pytest.importorskip("zarr")
     from bffile._zarr._array_store import BFArrayStore
