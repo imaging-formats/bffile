@@ -55,6 +55,7 @@ Here's exactly where each Java class used in `src/bffile/_biofile.py` is located
 - **Purpose**: Caching wrapper that serializes initialized readers to `.bfmemo` files
 - **How it works**: Wraps another reader and caches the initialized state after `setId()` to speed up subsequent opens
 - **Constructor we use**: `Memoizer(IFormatReader, long millisThreshold, Path memoDir)`
+- **Also used**: `Memoizer.KryoDeser`, its serializer, to copy readers in memory (see `_reader_factory.py`)
 
 #### 4. `loci.formats.in.DynamicMetadataOptions`
 

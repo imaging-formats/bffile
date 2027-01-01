@@ -52,6 +52,9 @@ def core_signature(reader: IFormatReader) -> list[tuple]:
 class ReaderPool:
     """The main reader plus up to `max_readers - 1` lazily created extra readers.
 
+    Extra readers are created one at a time, as several at once compete for the
+    disk and take longer. So `factory` is never called by two threads at once.
+
     Every Java call that depends on reader state (`setSeries`, `openBytes`, ...)
     must happen inside a lease, so no two threads ever share a reader.
 
@@ -81,7 +84,7 @@ class ReaderPool:
         self._cond = threading.Condition()
         self._idle: deque[IFormatReader] = deque([main])  # main always leftmost
         self._suspended: list[IFormatReader] = []  # extra readers to reopen
-        self._creating = 0
+        self._creating = False
         self._out = 0
         self._closing = False
         self._grow = max_readers > 1
@@ -202,8 +205,12 @@ class ReaderPool:
                     # Pop from the right, so extra readers are used before main.
                     self._out += 1
                     return self._idle.pop()
-                elif self._grow and len(self.all) + self._creating < self.max_readers:
-                    self._creating += 1
+                elif (
+                    self._grow
+                    and not self._creating
+                    and len(self.all) < self.max_readers
+                ):
+                    self._creating = True
                     return None
                 self._cond.wait()
 
@@ -226,9 +233,10 @@ class ReaderPool:
             self._undo_create(reader, failed=False)
             raise
         with self._cond:
-            self._creating -= 1
+            self._creating = False
             self.all.append(reader)
             self._out += 1
+            self._cond.notify_all()  # the next one can be created
         return reader
 
     def _undo_create(self, reader: IFormatReader | None, failed: bool) -> bool:
@@ -237,7 +245,7 @@ class ReaderPool:
             with suppress(Exception):
                 reader.close()
         with self._cond:
-            self._creating -= 1
+            self._creating = False
             first = failed and self._grow
             if failed:
                 self._grow = False
